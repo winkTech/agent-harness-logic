@@ -2127,16 +2127,20 @@ define('BashSafety', '安全命令放行', () => {
   return { pass: r.status === 0, detail: `安全命令 exit=${r.status}` };
 });
 
-define('BashSafety', 'write_bitstream and cfgmem commands are hard-blocked', () => {
+define('BashSafety', 'bitstream and cfgmem follow the active FPGA pack', () => {
   const p = path.join(HOME, 'core/engine/scripts/hooks/bash-safety-guard.cjs');
-  if (!fs.existsSync(p)) return { pass: true, skip: true, detail: 'bash-safety-guard.cjs missing' };
-  const stdin = JSON.stringify({
-    hook_event_name: 'PreToolUse',
-    tool_name: 'Bash',
-    tool_input: { command: 'vivado -mode batch -source build.tcl -tclargs write_bitstream top.bit' },
+  const { isPackEnabled } = require('../lib/pack-config.cjs');
+  const enabled = isPackEnabled('fpga');
+  const results = ['write_bitstream top.bit', 'write_cfgmem top.mcs'].map(command => {
+    const stdin = JSON.stringify({
+      hook_event_name: 'PreToolUse', tool_name: 'Bash',
+      tool_input: { command: 'vivado -mode batch -source build.tcl -tclargs ' + command },
+    });
+    const r = runNode(p, stdin);
+    const pass = r.status === (enabled ? 2 : 0) && /No-bit\/cfgmem/.test(r.stderr) === enabled;
+    return { pass, detail: command + ' exit=' + r.status + ' ' + r.stderr.slice(0, 160) };
   });
-  const r = runNode(p, stdin);
-  return { pass: r.status === 2 && /No-bit\/cfgmem/.test(r.stderr), detail: `exit=${r.status} stderr=${r.stderr.slice(0, 300)}` };
+  return { pass: results.every(r => r.pass), detail: results.map(r => r.detail).join(', ') };
 });
 
 define('DiagnosticWrites', '只读验证模式跳过 auto-record 写入', () => {
