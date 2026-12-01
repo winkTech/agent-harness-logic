@@ -25,6 +25,9 @@
  * 用法：sync-plugin-dist.cjs [--check]
  *       sync-plugin-dist.cjs [--check] --release --repo-url=<https-url> --owner=<name> --commit=<sha>
  * --check 在独立临时目录组装，发现漂移退出 1。
+ * --artifacts-only 组装或校验仓库工作树中的包，保留各宿主已发布的 marketplace 固定提交。
+ * --artifacts-only --repair-files 可在分发目录无法更名时备份、逐文件原子替换并校验；支持已有目录中的常规文件。
+ * 仅用于工作树维护。多文件读取方在修复期间可能看到不同版本的文件。
  */
 
 const fs = require('node:fs');
@@ -38,6 +41,7 @@ const { HARNESS_ROOT } = require('./lib/harness-root.cjs');
 const { resolveEnabledPacks } = require('./lib/pack-config.cjs');
 const { collectSkillSources, deployTarget } = require('./sync-skills.cjs');
 const { parseFrontmatter } = require('./rule-loader.cjs');
+const { withFileLockSync } = require('./lib/project-scope.cjs');
 
 const DIST_REL = 'dist/plugin';
 const DIST = path.join(HARNESS_ROOT, DIST_REL);
@@ -51,6 +55,96 @@ const DESCRIPTION = 'Runtime-neutral agent harness with safety gates, verificati
 
 function rmrf(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
+}
+
+function recoveryError(error, directory, failures) {
+  return Object.assign(new Error(error.message + '; rollback incomplete; retained ' + directory + ': ' + failures.join(', '),
+    { cause: error }), { recoveryDirectory: directory });
+}
+
+function publishBundles(entries, { rename = fs.renameSync, windows = process.platform === 'win32',
+  wait = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } = {}) {
+  // Antivirus scans and readers without FILE_SHARE_DELETE can briefly hold a directory.
+  const delays = [50, 100, 200, 400, 600, 800];
+  function move(from, to) {
+    for (let attempt = 0; ; attempt++) {
+      try { rename(from, to); return; }
+      catch (error) {
+        if (!windows || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt === delays.length) throw error;
+        wait(delays[attempt]);
+      }
+    }
+  }
+  const changes = [];
+  try {
+    for (const { target, staged, backup } of entries) {
+      const step = { target, staged, backup, saved: false, installed: false };
+      changes.push(step);
+      if (fs.existsSync(target)) { move(target, backup); step.saved = true; }
+      move(staged, target);
+      step.installed = true;
+    }
+  } catch (error) {
+    const failed = [];
+    for (const { target, staged, backup, saved, installed } of changes.reverse()) {
+      try {
+        if (installed) move(target, staged);
+        if (saved) move(backup, target);
+      } catch (rollback) {
+        failed.push(backup + ' -> ' + target + ': ' + rollback.message);
+      }
+    }
+    if (failed.length) throw recoveryError(error, path.dirname(entries[0].staged), failed);
+    throw error;
+  }
+}
+
+function repairBundleFiles(entries, rename = fs.renameSync) {
+  const changes = [];
+  for (const { target, staged, backup, files } of entries) {
+    const old = filesIn(target);
+    const dirty = differences(files, old);
+    fs.cpSync(target, backup, { recursive: true, errorOnExist: true, force: false });
+    if (differences(old, filesIn(backup)).length) throw new Error('Backup differs from ' + target);
+    for (const name of dirty) {
+      const current = path.join(target, name), next = path.join(staged, name);
+      const before = old.has(name), after = files.has(name);
+      if ((!before && fs.existsSync(current)) || (!after && fs.existsSync(next))
+          || !fs.existsSync(path.dirname(current)) || !fs.existsSync(path.dirname(next))) {
+        throw new Error('Directory layout changed at ' + current + '; directory promotion required');
+      }
+      changes.push({ target: current, staged: next, backup: path.join(backup, name), before, after });
+    }
+  }
+  const applied = [];
+  try {
+    for (const change of changes) {
+      if (change.after) rename(change.staged, change.target);
+      else rename(change.target, change.staged);
+      applied.push(change);
+    }
+    for (const { target, files } of entries) {
+      const drift = differences(files, filesIn(target));
+      if (drift.length) throw new Error('Bundle readback failed: ' + path.join(target, drift[0]));
+    }
+  } catch (error) {
+    const failed = [];
+    for (const change of applied.reverse()) {
+      try {
+        if (change.before) {
+          fs.copyFileSync(change.backup, change.staged);
+          rename(change.staged, change.target);
+        } else rename(change.target, change.staged);
+      } catch (rollback) { failed.push(change.backup + ' -> ' + change.target + ': ' + rollback.message); }
+    }
+    for (const { target, backup } of entries) {
+      try {
+        if (differences(filesIn(backup), filesIn(target)).length) failed.push('restored tree differs from ' + backup);
+      } catch (readback) { failed.push(backup + ': ' + readback.message); }
+    }
+    if (failed.length) throw recoveryError(error, path.dirname(entries[0].staged), failed);
+    throw error;
+  }
 }
 
 function copyTree(src, dest) {
@@ -91,6 +185,8 @@ function buildDist(output, opts = {}) {
   );
   copyFile(path.join(HARNESS_ROOT, 'hosts', 'codex', 'patch-hook.cjs'),
     path.join(output, 'hosts', 'codex', 'patch-hook.cjs'));
+  copyFile(path.join(HARNESS_ROOT,'hosts','codex','workflow-token-audit.cjs'),
+    path.join(output,'hosts','codex','workflow-token-audit.cjs'));
   const latencyRegistrations = path.join('hosts', 'claude-code', 'registrations.json');
   copyFile(path.join(HARNESS_ROOT, latencyRegistrations), path.join(output, latencyRegistrations));
 
@@ -357,7 +453,10 @@ function releaseSource(options, files) {
 
 function main() {
   const { values } = parseArgs({ options: { check: { type: 'boolean' }, release: { type: 'boolean' }, local: { type: 'boolean' },
-    packs: { type: 'string' }, 'repo-url': { type: 'string' }, owner: { type: 'string' }, commit: { type: 'string' } } });
+    'artifacts-only': {type:'boolean'}, 'repair-files': {type:'boolean'}, packs: { type: 'string' }, 'repo-url': { type: 'string' }, owner: { type: 'string' }, commit: { type: 'string' } } });
+  if (values['repair-files'] && (!values['artifacts-only'] || values.check)) {
+    throw new Error('--repair-files requires --artifacts-only and a writable checkout run');
+  }
   const tempParent = values.check ? os.tmpdir() : path.dirname(DIST);
   fs.mkdirSync(tempParent, { recursive: true });
   const work = fs.mkdtempSync(path.join(tempParent, 'plugin-build-'));
@@ -365,20 +464,21 @@ function main() {
   const stagedAg = path.join(work, 'antigravity-plugin');
   const backup = path.join(work, 'previous');
   const backupAg = path.join(work, 'previous-ag');
+  let preserveWork = false;
   try {
     buildDist(staged, { packs: values.packs });
     const hasAgDist = buildAntigravityDist(staged, stagedAg, { packs: values.packs });
     const files = filesIn(staged);
     const agFiles = hasAgDist ? filesIn(stagedAg) : null;
-    if (values.release && values.local) throw new Error('Choose either --release or --local');
+    if ([values.release,values.local,values['artifacts-only']].filter(Boolean).length > 1) throw new Error('Choose one distribution mode');
     const existingPath = path.join(HARNESS_ROOT, '.claude-plugin/marketplace.json');
     const existing = fs.existsSync(existingPath) ? JSON.parse(fs.readFileSync(existingPath, 'utf8')) : null;
     const pin = existing?.plugins?.find(p => p.name === PLUGIN_NAME)?.source;
     const release = values.release ? values : !values.local && pin?.source === 'git-subdir'
       ? { commit: pin.sha, 'repo-url': pin.url, owner: existing.owner?.name } : null;
-    const source = release ? releaseSource(release, files) : './' + DIST_REL;
+    const source = release && !values['artifacts-only'] ? releaseSource(release, files) : './' + DIST_REL;
     const base = { name: 'agent-harness-logic', owner: { name: release?.owner || PROJECT_NAME } };
-    const catalogs = {
+    const catalogs = values['artifacts-only'] ? {} : {
       [require(path.join(HARNESS_ROOT, 'hosts/codex/connect.cjs')).catalogPath]: { name: base.name, interface: { displayName: PROJECT_NAME },
         plugins: [{ name: PLUGIN_NAME, source: { source: 'local', path: './' + DIST_REL },
           policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' }, category: 'Developer Tools' }] },
@@ -398,27 +498,29 @@ function main() {
       }
       if (drift.length) throw new Error('Distribution drift: ' + drift.slice(0, 10).join(', '));
     } else {
-      if (!fs.existsSync(DIST) || differences(files, filesIn(DIST)).length) {
-        if (fs.existsSync(DIST)) fs.renameSync(DIST, backup);
-        try { fs.renameSync(staged, DIST); }
-        catch (error) {
-          if (fs.existsSync(backup)) fs.renameSync(backup, DIST);
-          throw error;
+      withFileLockSync(path.join(tempParent, '.plugin-publication'), () => {
+        const bundles = [{ target: DIST, staged, backup, files }];
+        if (hasAgDist) bundles.push({ target: AG_DIST, staged: stagedAg, backup: backupAg, files: agFiles });
+        const changed = bundles.filter(bundle => !fs.existsSync(bundle.target)
+          || differences(bundle.files, filesIn(bundle.target)).length);
+        if (values['repair-files']) repairBundleFiles(changed);
+        else {
+          try { publishBundles(changed); } catch (error) {
+            if (values['artifacts-only'] && process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) {
+              console.error('[sync-plugin-dist] Windows denied directory replacement. Checkout repair: --artifacts-only --repair-files (atomic per file; readers can see mixed versions during repair).');
+            }
+            throw error;
+          }
         }
-      }
-      if (hasAgDist && (!fs.existsSync(AG_DIST) || differences(agFiles, filesIn(AG_DIST)).length)) {
-        if (fs.existsSync(AG_DIST)) fs.renameSync(AG_DIST, backupAg);
-        try { fs.renameSync(stagedAg, AG_DIST); }
-        catch (error) {
-          if (fs.existsSync(backupAg)) fs.renameSync(backupAg, AG_DIST);
-          throw error;
-        }
-      }
-      for (const [name, catalog] of Object.entries(catalogs)) copyFromObject(catalog, path.join(HARNESS_ROOT, name));
+        for (const [name, catalog] of Object.entries(catalogs)) copyFromObject(catalog, path.join(HARNESS_ROOT, name));
+      }, { timeoutMs: 120000, staleMs: 600000 });
     }
     console.log('[sync-plugin-dist] ' + (values.check ? '零漂移' : '插件与目录已生成'));
+  } catch (error) {
+    preserveWork = error.recoveryDirectory === work;
+    throw error;
   } finally {
-    if ((fs.existsSync(DIST) || !fs.existsSync(backup)) && (fs.existsSync(AG_DIST) || !fs.existsSync(backupAg))) rmrf(work);
+    if (!preserveWork) rmrf(work);
   }
 }
 
@@ -426,4 +528,4 @@ if (require.main === module) {
   try { main(); }
   catch (error) { console.error('[sync-plugin-dist] ' + error.message); process.exitCode = 1; }
 }
-module.exports = { filesIn, differences };
+module.exports = { filesIn, differences, publishBundles, repairBundleFiles };

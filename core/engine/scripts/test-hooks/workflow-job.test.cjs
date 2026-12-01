@@ -27,6 +27,17 @@ setTimeout(() => process.exit(Number(process.argv[4] || 0)), Number(process.argv
   return {cwd,stateDir,spec};
 }
 
+test('distinct Vivado submissions from independent state directories take turns on the machine', {timeout:20000}, async t => {
+  const {spec,stateDir} = fixture(t);
+  const submissions = [stateDir,stateDir+'-second'].map((dir,index) => {
+    const job = submitJob({...spec,stateDir:dir,action:'vivado',attempt:index+1});
+    return waitJob(dir,job.jobId);
+  });
+  const results = (await Promise.all(submissions)).sort((a,b) => a.toolStartedAt.localeCompare(b.toolStartedAt));
+  assert.ok(results.every(row => row.status==='succeeded' && row.admission==='granted'));
+  assert.ok(Date.parse(results[1].toolStartedAt) >= Date.parse(results[0].toolStartedAt)+300);
+});
+
 test('independent callers attach to one offline job and receive the same durable result', {timeout:20000}, async t => {
   const {cwd,stateDir,spec} = fixture(t);
   const submit = 'const {submitJob}=require(process.argv[1]); console.log(submitJob(JSON.parse(process.argv[2])).jobId);';
@@ -89,8 +100,19 @@ test('explicit recoverDead archives interrupted jobs under the same identity wit
     "const fs=require('node:fs');",
     "const mode=fs.readFileSync('recover-mode.txt','utf8').trim();",
     "fs.appendFileSync('recover-runs.txt',mode+'\\n');",
-    "if (mode==='hang') { fs.writeFileSync('recover-started','1'); setTimeout(()=>{},5000); }",
-    "else process.exit(0);",
+    "if (mode==='hang') {",
+    "  fs.writeFileSync('recover-started',String(process.pid));",
+    "  const limit=setTimeout(()=>process.exit(2),11000);",
+    "  const watch=setInterval(()=>{",
+    "    if (fs.readFileSync('recover-mode.txt','utf8').trim()==='ok') {",
+    "      clearInterval(watch);",
+    "      setTimeout(()=>{fs.writeFileSync('orphan-finished','1'); clearTimeout(limit);},450);",
+    "    }",
+    "  },25);",
+    "} else {",
+    "  try {process.kill(Number(fs.readFileSync('recover-started','utf8')),0); console.error('overlapping orphan'); process.exit(8);}",
+    "  catch (e) {if(e.code!=='ESRCH') throw e;}",
+    "}",
   ].join('\n'));
   const job = {...spec,args:[runnerScript]};
   const first = submitJob(job);
@@ -100,12 +122,16 @@ test('explicit recoverDead archives interrupted jobs under the same identity wit
   assert.equal(submitJob(job).status,'lost');
 
   fs.writeFileSync(flagFile,'ok');
-  const recovered = submitJob({...job,recoverDead:true});
-  assert.equal(recovered.jobId,first.jobId);
-  assert.equal(recovered.reused,false);
-  const done = await waitJob(stateDir,recovered.jobId);
-  assert.equal(done.status,'succeeded');
-  assert.ok(fs.readdirSync(stateDir).some(name => name.startsWith('dead-'+first.jobId.slice(0,16))));
+  const submit = 'console.log(JSON.stringify(require(process.argv[1]).submitJob(JSON.parse(process.argv[2]))));';
+  const calls = await Promise.all(Array.from({length:3},()=>node(process.execPath,
+    ['-e',submit,runner,JSON.stringify({...job,recoverDead:true})])));
+  const recovered = calls.map(c=>JSON.parse(c.stdout));
+  assert.ok(recovered.every(r=>r.jobId===first.jobId));
+  assert.equal(recovered.filter(r=>!r.reused).length,1);
+  const done = await waitJob(stateDir,first.jobId);
+  assert.equal(done.status,'succeeded',JSON.stringify(done)+' '+fs.readFileSync(done.logPath,'utf8'));
+  assert.equal(fs.readFileSync(path.join(cwd,'recover-runs.txt'),'utf8'),'hang\nok\n');
+  assert.equal(fs.readdirSync(stateDir).filter(name=>name.startsWith('dead-'+first.jobId.slice(0,16))).length,1);
 
   const failedJob = {...spec,args:[spec.args[0],'det-fail','10','5']};
   const failed = await waitJob(stateDir,submitJob(failedJob).jobId);
@@ -135,6 +161,29 @@ test('the launched tool gets only approved environment and never reuses another 
     else process.env.WORKFLOW_PRIVATE = previous;
   }
 });
+
+test('Windows recovery retries a transient archive sharing error without discarding the old receipt',
+  {skip:process.platform!=='win32',timeout:12000}, async t => {
+    const {stateDir,spec} = fixture(t);
+    const first = submitJob(spec);
+    cancelJob(stateDir,first.jobId);
+    assert.equal((await waitJob(stateDir,first.jobId)).status,'cancelled');
+    const dir = path.join(stateDir,first.jobId);
+    const rename = fs.renameSync;
+    let retries=0;
+    t.mock.method(fs,'renameSync',(src,dst) => {
+      if (src===dir && retries<2) {
+        retries++;
+        throw Object.assign(new Error('sharing violation'),{code:'EPERM'});
+      }
+      return rename(src,dst);
+    });
+    assert.equal(submitJob({...spec,recoverDead:true}).reused,false);
+    assert.equal((await waitJob(stateDir,first.jobId)).status,'succeeded');
+    assert.equal(retries,2);
+    const archive = fs.readdirSync(stateDir).find(name=>name.startsWith('dead-'));
+    assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir,archive,'receipt.json'),'utf8')).status,'cancelled');
+  });
 
 test('a final receipt wins a supervisor-exit race and inconsistent green evidence is rejected', t => {
   const {stateDir,spec} = fixture(t);

@@ -400,7 +400,10 @@ test('existing Golden and RTL dispatch enforce on-disk evidence in lite and unat
       resources: Object.fromEntries(['DSP', 'LUT', 'BRAM'].map(k => [k, { estimate: 0, limit: 1 }])) });
     json(measurement, widths); sealP2();
     const plan = 'var/workflow/p3-plan.json', p3 = 'var/workflow/p3/demo.json';
-    json(plan, { strategySha256: digest(files[1]), modules: { demo: ['normal', 'boundary'] } });
+    json('audit/tap.json',{stage:'sum',lanes:['x'],samples:[{id:0,values:[1]}]});
+    json(plan, { strategySha256: digest(files[1]), modules: { demo: ['normal', 'boundary'] },
+      observations:{demo:[{port:'out',stage:'sum',mode:'transaction',lanes:['x'],reference:{file:'audit/tap.json',sha256:digest('audit/tap.json')}}]},
+      leafTiming:{demo:{required:false,reason:'Single registered fixture output.'}} });
     const probes = { tb: {}, checker: {} };
     const p3Paths = [...files, model, plan];
     for (const component of Object.keys(probes)) for (const kind of ['good', 'fault']) {
@@ -706,6 +709,131 @@ test('hdl alias delegates to the dag workflow with original args', async () => {
   assert(run.ok, `hdl alias threw: ${run.error?.message}`);
   assert(run.result.delegatedName === 'hdl-coding-dag-workflow', 'alias did not delegate to dag workflow');
   assert(run.result.delegatedArgs.modules[0] === 'demo', 'alias did not forward args');
+});
+
+test('system signoff stops actual DAG dispatch at the first failed boundary', async () => {
+  const args = {modules:['demo'],systemSignoff:true,confirmAllCheckpoints:true};
+  for (const [rejected,forbidden] of [
+    ['load','p1b-algo-arch'], ['design','p2-fixed-point'], ['vectors','rtl-code-demo'], ['integration','p5-golden'],
+    ['result','p6-regression'], ['regression','p6b-vivado-check'], ['none',null],
+  ]) {
+    const dig = 'a'.repeat(64);
+    const fixture = hdlDeepStubAgent();
+    const run = await runWorkflow('hdl-coding-dag-workflow',args,{agent:(prompt,options) => {
+      if (!options.label.startsWith('system-')) return fixture(prompt,options);
+      const stage = options.label.slice(7), ok = stage !== rejected;
+      return {executed:true,ok,failures:ok ? [] : ['replayed boundary failure'],
+        gateJson:JSON.stringify({gate:'hdl-evidence-gate',ok,system:{ok,stage,scopeSha256:dig,loadScopeSha256:dig,registrySha256:dig,
+          evidenceSha256:dig,cases:['burst']}})};
+    }});
+    if (forbidden) {
+      assert(!run.ok && run.error.message.includes('replayed boundary failure'), rejected+': '+run.error?.message);
+      assert(!run.calls.some(call=>call.opts.label===forbidden),'unexpected dispatch '+forbidden);
+    } else {
+      assert(run.ok, run.error?.message);
+      assert(run.result.releaseEligible === false,'skipped Vivado cannot authorize physical release');
+    }
+  }
+});
+
+test('product release requires signed P4 and a native route for the reviewed board', async () => {
+  const digest = 'a'.repeat(64), target = {scope:'board',top:'board',part:'fixture',strictReceipt:'strict.json'};
+  for (const [mode,reason] of [['fallback','native evidence'],['no-policy','releaseTarget'],['no-design-signature','systemScopeSha256'],
+    ['conflicting-request','Requested part differs'],['no-signature','strictReleaseSha256'],
+    ['wrong-part','matching native routed'],['wrong-top','matching native routed'],['ooc','matching native routed'],
+    ['no-io','matching native routed'],['p5-only',null],['board',null],['core',null],
+    ['core-unconstrained','matching native routed'],['core-as-board','board releaseTarget']]) {
+    const core=mode.startsWith('core');
+    const signedTarget=core ? {...target,scope:'ooc',top:'core'} : target;
+    const args = {modules:['demo'],systemSignoff:true,productRelease:mode==='core-as-board' || (!core && mode !== 'p5-only'),confirmAllCheckpoints:true,
+      ...(mode === 'conflicting-request' ? {part:'different'} : {}),
+      checkpoints:{'design-review':{confirmed:true,systemScopeSha256:mode === 'no-design-signature' ? undefined : digest},
+        'evidence-review':{confirmed:true,strictReleaseSha256:mode === 'no-signature' ? undefined : digest}}};
+    const stub = hdlDeepStubAgent();
+    const evidence = (prompt,options) => {
+      if (!options.label.startsWith('system-')) return stub(prompt,options);
+      const stage = options.label.slice(7);
+      return {executed:true,ok:true,failures:[],gateJson:JSON.stringify({gate:'hdl-evidence-gate',ok:true,
+        system:{ok:true,stage,scopeSha256:digest,loadScopeSha256:digest,registrySha256:digest,evidenceSha256:digest,
+          strictReleaseSha256:digest,releaseTarget:['no-policy','p5-only'].includes(mode) ? null : signedTarget,cases:['B4']}})};
+    };
+    const raw = {ok:true,top:mode === 'wrong-top' ? 'other' : signedTarget.top,part:mode === 'wrong-part' ? 'other' : 'fixture',
+      mode:core?'ooc':'default',constrained:mode!=='core-unconstrained',io_constrained:!core && mode !== 'no-io',stages_run:['synth','route'],synth:{critical:0,error:0},
+      route:{critical:0,error:0,whs:0.1,wns:0.2},blocking:[]};
+    const action = async req => {
+      if (req.kind === 'evidence') return evidence(req.argv.join(' '),{label:req.label});
+      assert(req.kind === 'vivado' && req.system === true &&
+        JSON.stringify(req.releaseTarget) === JSON.stringify(mode === 'p5-only' ? undefined : signedTarget),'lost native target');
+      return {tool_available:true,flow_ran:true,ok:true,blocking_items:[],critical:0,errors:0,
+        evidencePath:'jobs/board/report.json',report:raw,exitCode:0,nativeScope:core || mode === 'ooc' ? 'ooc' : 'board'};
+    };
+    action.supports = kind => ['evidence','vivado'].includes(kind);
+    const run = await runWorkflow('hdl-coding-dag-workflow',args,{agent:evidence,workflowAction:mode === 'fallback' ? undefined : action});
+    if (reason) assert(!run.ok && run.error.message.includes(reason),mode+': '+run.error?.message);
+    else assert(run.ok && run.result.releaseEligible === (mode === 'board') &&
+      run.result.coreOocEligible === (mode==='core'),mode+': '+run.error?.message);
+  }
+});
+
+if (process.env.HDL_WIFI_AUDIT) test('P5 rejects the archived silent B4 assertion on the real evidence path before dispatch', async () => {
+  const project = path.join(process.env.HDL_WIFI_AUDIT,'project');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'workflow-b4-replay-'));
+  try {
+    const write = (name, data) => {
+      const file = path.join(root,name);
+      fs.mkdirSync(path.dirname(file),{recursive:true});
+      fs.writeFileSync(file,typeof data === 'string' || Buffer.isBuffer(data) ? data : JSON.stringify(data));
+    };
+    const tb = '02_sim/top/tb_top_b4.sv', rtl = 'rtl/phy_rebuild_pair_reader.sv';
+    write(tb,fs.readFileSync(path.join(project,'var/workflow/p5/xsim-b4-gap/tb_top_b4.sv')));
+    write(rtl,fs.readFileSync(path.join(project,'01_src/00_hdl/top/phy_rebuild_pair_reader.sv')));
+    write('rtl.f',rtl+'\n');
+    write('scope.txt',fs.readFileSync(path.join(project,'06_doc/system_context.md')));
+    const design = {workload:{rateUnit:'samples/cycle',peakRate:8,
+      sustainedRate:{value:2,window:'complete four-frame calendar including intergroup idle'},maxBurst:{count:4,unit:'frames'},
+      latency:{startEvent:'first preamble ADC sample',endEvent:'PSDU/status committed to internal queue',maxCycles:1280000}},
+      checks:[{kind:'scope',id:'B4',file:'scope.txt',assertions:[{contains:'每组 4 帧'}]}],
+      notApplicable:Object.fromEntries(['probe','oracle','vector','service','instance','port','slices','fieldSources'].map(k=>[k,'isolated diagnostic replay']))};
+    const parameters = {tail_idle:100000};
+    // This replay reaches P5: provide the independent P1b deadline evidence
+    // from the actual four completed frames, including the following fatal.
+    const rawLog=fs.readFileSync(path.join(project,'var/workflow/p5/xsim-b4-gap/xsim.log'));
+    write('b4-xsim.log',rawLog);
+    const frames=[...rawLog.toString('utf8').matchAll(/^B4_FRAME seq=(\d+) .*?\blatency=(\d+)/gm)];
+    assert(frames.map(m=>m[1]).join(',')==='0,1,2,3','incomplete B4 frame records');
+    design.scheduleContract={inputs:[tb,rtl,'scope.txt','b4-xsim.log'],cases:{B4:'onTime'}};
+    design.scheduleReceipt='b4-deadline.json';
+    const inputs=Object.fromEntries(design.scheduleContract.inputs.map(name=>[name,
+      require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(root,name))).digest('hex')]));
+    const deadlineCycles=design.workload.latency.maxCycles;
+    const latency=frames.map(m=>Number(m[2]));
+    write(design.scheduleReceipt,{basis:'rtl',inputs,deadlineCycles,rows:[{scene:'B4',frames:latency.length,
+      late:latency.filter(n=>n>deadlineCycles).length,max_cycles:Math.max(...latency)}]});
+    write('06_doc/simulation-profile.json',{simulation:{dutTop:'phy_rebuild_pair_reader',topSource:rtl,sourceManifest:'rtl.f',parameters,roms:[],successMarker:'B4_PASS',
+      metrics:[{kind:'count',name:'reader_overlap',min:1}]}});
+    write('var/workflow/p3-plan.json',{systemEvidence:{burst:'B4'}});
+    write('var/workflow/system-regression.json',{cases:{burst:tb}});
+    write('var/workflow/simulation-preflight.json',{parameters,inputs:[tb,rtl],testbench:tb,workDir:'02_sim',roms:[],
+      smoke:{log:'short.log',exit:'short.exit'},run:{log:'long.log',exit:'long.exit'}});
+    const stub = hdlDeepStubAgent();
+    const runDag = () => runWorkflow('hdl-coding-dag-workflow',{modules:['demo'],systemSignoff:true,projectRoot:root,confirmAllCheckpoints:true},
+      {agent:(prompt,opt) => {
+        if (!opt.label.startsWith('system-')) return stub(prompt,opt);
+        const stage = opt.label.slice(7);
+        const r = require('node:child_process').spawnSync(process.execPath,[path.join(HOME,'core/engine/scripts/hdl-evidence-gate.cjs'),
+          '--project-root',root,'--system-phase',stage],{encoding:'utf8',windowsHide:true});
+        const report = JSON.parse(r.stdout.slice(0,r.stdout.lastIndexOf('RESULT:')));
+        return {executed:true,ok:r.status === 0,failures:report.failures,gateJson:JSON.stringify(report)};
+      }});
+    write('06_doc/hdl-design-profile.json',{...design,workload:{...design.workload,maxBurst:undefined}});
+    const absentBurst = await runDag();
+    assert(!absentBurst.ok && absentBurst.error.message.includes('workload.maxBurst'),String(absentBurst.error));
+    assert(!absentBurst.calls.some(c=>c.opts.label === 'p1b-logic-arch'),'missing burst permitted microarchitecture dispatch');
+    write('06_doc/hdl-design-profile.json',design);
+    const run = await runDag();
+    assert(!run.ok && run.error.message.includes('compound $fatal omits values for reader_overlap'),String(run.error));
+    assert(!run.calls.some(c => ['p5-golden','p6-regression','p6b-vivado-check'].includes(c.opts.label)),'costly work was dispatched');
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 
 async function main() {

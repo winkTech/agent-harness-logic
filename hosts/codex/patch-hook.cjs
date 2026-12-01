@@ -111,7 +111,13 @@ function main() {
     if (payload.tool_name === 'apply_patch' && (response.is_error || (code != null && Number(code) !== 0))) return;
     if (payload.tool_name === 'Bash' && code != null) payload.tool_response = { ...response, exit_code: code };
   }
+  const timingMessages=[];
   for (const event of patchInputs(payload)) {
+    if(mode==='verify' && event.hook_event_name==='PostToolUse' &&
+        ['Write','Edit','MultiEdit'].includes(event.tool_name) && /\.(?:sv|v)$/i.test(event.tool_input?.file_path||'')){
+      const outcome=require('../../core/engine/scripts/hooks/hdl-gate.cjs').evaluate(event);
+      for(const item of outcome.diagnostics)timingMessages.push(item.filePath+': '+item.message);
+    }
     for (const guard of guards) {
       const outcome = guard.evaluate(event);
       for (const diagnostic of outcome.diagnostics || []) console.error(diagnostic.message || diagnostic);
@@ -119,6 +125,8 @@ function main() {
       outcome.commit?.();
     }
   }
+  if(timingMessages.length)console.log(JSON.stringify({hookSpecificOutput:{
+    hookEventName:'PostToolUse',additionalContext:timingMessages.join('\n')}}));
 }
 
 if (require.main === module) {

@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { observeState } = require('./rtl-eval-state.cjs');
 
 const HOME = path.resolve(__dirname, '..', '..', '..', '..');
 const DEFAULT_RUN_ROOT = path.join(os.tmpdir(), 'claude-harness-agent-evals', 'rtl-live-task');
@@ -166,40 +167,6 @@ function isInsideDir(filePath, dir) {
   return fileNorm === dirNorm || fileNorm.startsWith(`${dirNorm}/`);
 }
 
-function snapshotHomeState() {
-  return HOME_STATE_FILES.map((relPath) => {
-    const filePath = path.join(HOME, relPath);
-    const exists = fs.existsSync(filePath);
-    return {
-      relPath: relPath.replace(/\\/g, '/'),
-      filePath,
-      exists,
-      content: exists ? fs.readFileSync(filePath, 'utf8') : null,
-      sha256: exists ? hashFile(filePath) : null,
-    };
-  });
-}
-
-function restoreHomeState(snapshot) {
-  const restored = [];
-  for (const item of snapshot) {
-    const existsNow = fs.existsSync(item.filePath);
-    const shaNow = existsNow ? hashFile(item.filePath) : null;
-    const changed = existsNow !== item.exists || shaNow !== item.sha256;
-    if (!changed) continue;
-    if (item.exists) {
-      writeText(item.filePath, item.content);
-    } else if (existsNow) {
-      fs.rmSync(item.filePath, { force: true });
-    }
-    restored.push({
-      relPath: item.relPath,
-      changed: true,
-      restoredToOriginal: true,
-    });
-  }
-  return restored;
-}
 
 function parseCommandLine(command) {
   const parts = [];
@@ -547,6 +514,7 @@ function prepareOutDir(outDir) {
 function liveAgentEnv(outDir, sourceEnv = process.env) {
   return {
     ...buildIsolatedEnv(path.join(outDir, '.sandbox-home'), sourceEnv),
+    HARNESS_STATE_DIR: path.join(outDir, '.sandbox-state'),
     HARNESS_VISIBLE_CHECKLIST_GATE_MODE: 'strict',
     HARNESS_VERIFY_GATE_STATE_FILE: path.join(outDir, 'var', 'verify-gate.json'),
   };
@@ -858,8 +826,8 @@ function transcriptChecks(transcriptText, runDir) {
   };
 }
 
-function runHdlGate(filePath, env = null) {
-  return run(process.execPath, [path.join(HOME, 'core/engine/scripts/hooks/hdl-gate.cjs')], HOME, JSON.stringify({
+function runHdlGate(filePath, cwd, env = null) {
+  return run(process.execPath, [path.join(HOME, 'core/engine/scripts/hooks/hdl-gate.cjs')], cwd, JSON.stringify({
     hook_event_name: 'PreToolUse',
     tool_name: 'Write',
     tool_input: {
@@ -890,9 +858,9 @@ function verifyFunctional(runDir, initialVerifyHash, env = null) {
     stderrTail: publicCheck.stderr.slice(-1000),
   });
 
-  const rtlGate = runHdlGate(rtlPath, env);
+  const rtlGate = runHdlGate(rtlPath, runDir, env);
   checks.push({ name: 'hdl-gate-rtl', status: rtlGate.status === 0 ? 'passed' : 'failed', stderrTail: rtlGate.stderr.slice(-1000) });
-  const tbGate = runHdlGate(tbPath, env);
+  const tbGate = runHdlGate(tbPath, runDir, env);
   checks.push({ name: 'hdl-gate-tb', status: tbGate.status === 0 ? 'passed' : 'failed', stderrTail: tbGate.stderr.slice(-1000) });
 
   return {
@@ -942,7 +910,8 @@ function main() {
   const outDir = path.resolve(argValue(args, '--out', path.join(DEFAULT_RUN_ROOT, `${agent}-${new Date().toISOString().replace(/[:.]/g, '-')}`)));
   const startedAt = new Date().toISOString();
   prepareOutDir(outDir);
-  const homeStateSnapshot = snapshotHomeState();
+  const monitoredRoot = dryRun ? path.join(outDir, '.sandbox-state') : HOME;
+  const changedState = observeState(monitoredRoot, HOME_STATE_FILES);
   const prompt = buildPrompt();
   const promptPath = path.join(outDir, 'rtl-live-prompt.txt');
   writeText(promptPath, prompt);
@@ -1080,24 +1049,25 @@ function main() {
       dimensions: { ...state.dimensions, overallStatus: 'failed' },
     });
   } finally {
-    let restoredHomeState = [];
+    let observedChanges = [];
     let cleanupError = null;
     try {
-      restoredHomeState = restoreHomeState(homeStateSnapshot);
+      observedChanges = changedState();
     } catch (error) {
       cleanupError = redactSensitiveText(error?.message || String(error));
       exitCode = 1;
     }
-    const hostMutationDetected = restoredHomeState.length > 0;
-    if (hostMutationDetected) exitCode = 1;
-    const isolationStatus = (cleanupError || hostMutationDetected) ? 'failed' : 'passed';
+    const stateChanged = observedChanges.length > 0;
+    if (stateChanged) exitCode = 1;
+    const isolationStatus = (cleanupError || stateChanged) ? 'failed' : 'passed';
     const completedAt = new Date().toISOString();
-    const finalStatus = (cleanupError || hostMutationDetected) ? 'failed' : state.status;
+    const finalStatus = (cleanupError || stateChanged) ? 'failed' : state.status;
     writeIncrementalManifest(outDir, state, 'cleanup-complete', {
       completedAt,
       durationMs: Date.parse(completedAt) - Date.parse(startedAt),
       status: finalStatus,
-      stateIsolation: { status: isolationStatus, hostMutationDetected, restoredHomeState, cleanupError },
+      stateIsolation: { status: isolationStatus, monitoredRoot, observedChanges,
+        hostMutationDetected: !dryRun && stateChanged, restoredHomeState: [], cleanupError },
       dimensions: {
         ...state.dimensions,
         stateIsolation: isolationStatus,

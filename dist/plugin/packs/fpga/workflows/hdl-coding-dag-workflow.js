@@ -365,6 +365,36 @@ const modules = args?.modules || [];
 // 例化层次核对并在矛盾时纠正 (见 _checkModuleOrder), 所以这里必须是 let。
 let moduleOrder = args?.moduleOrder || modules;
 const liteMode = args?.lite === true;
+const systemFlow = modules.length > 1 || args?.systemSignoff === true || args?.productRelease === true;
+let reviewedLoadScope, reviewedSystemScope, registeredSystemJobs, acceptedP5;
+let releaseTarget, releaseEligible = false, coreOocEligible = false;
+
+async function systemGate(stage, extra = []) {
+  const raw = await _evidenceGate(['--system-phase',stage,...extra], 'system-'+stage, 'System evidence: '+stage);
+  const report = _parseStrictJsonObject(raw.gateJson);
+  const result = report?.system;
+  if (raw.ok !== true || report?.gate !== 'hdl-evidence-gate' || report.ok !== true ||
+      result?.ok !== true || result.stage !== stage || !/^[a-f0-9]{64}$/.test(result.scopeSha256 || '') ||
+      !/^[a-f0-9]{64}$/.test(result.loadScopeSha256 || '') ||
+      (!['load','design'].includes(stage) && !/^[a-f0-9]{64}$/.test(result.registrySha256 || ''))) {
+    throw new Error('System '+stage+' blocked: '+(raw.failures || []).join('; '));
+  }
+  if (reviewedSystemScope && reviewedSystemScope !== result.scopeSha256) throw new Error('System contract changed since design-review');
+  if (reviewedLoadScope && reviewedLoadScope !== result.loadScopeSha256) throw new Error('Workload changed since system-review');
+  if (registeredSystemJobs && registeredSystemJobs !== result.registrySha256) throw new Error('P3 system regression jobs changed');
+  if (stage === 'design') {
+    releaseTarget = result.releaseTarget;
+    if (args?.productRelease === true && releaseTarget?.scope !== 'board') throw new Error('Product release requires a board releaseTarget in design review');
+    if (releaseTarget && fpgaPart && fpgaPart !== releaseTarget.part) throw new Error('Requested part differs from signed releaseTarget');
+    if (releaseTarget && (liteMode || !hasExplicitAction('evidence') || !hasExplicitAction('vivado')))
+      throw new Error('Physical release requires full system verification and native evidence/Vivado bindings');
+  }
+  if (releaseTarget && ['integration','result','regression'].includes(stage) &&
+      (!/^[a-f0-9]{64}$/.test(result.strictReleaseSha256 || '') ||
+       args?.checkpoints?.['evidence-review']?.strictReleaseSha256 !== result.strictReleaseSha256))
+    throw new Error('[WorkflowCheckpoint:evidence-review] Confirm current '+releaseTarget.scope+' strictReleaseSha256='+result.strictReleaseSha256);
+  return result;
+}
 if (args?.stopAfter !== undefined && args.stopAfter !== 'p3') throw new Error('stopAfter must be p3 when limiting execution to verification preparation');
 const preparationOnly = args?.stopAfter === 'p3';
 let verifiedFixedPointDigest;
@@ -461,8 +491,10 @@ nodes.p1a_sys_design = {
 - A4 signal_chain_analysis.md: 逐级信号形态、幅度、SNR、动态余量与瓶颈标注
 - A5 performance_bounds.md: 理论界(CRLB/Shannon等)与预期差值 dB
 - A6 fixed_point_strategy.md: 逐级位宽、Q 格式草案、溢出/截断策略
+${systemFlow ? '按 system-signoff.md 在 06_doc/hdl-design-profile.json 填 workload 的 peakRate、sustainedRate（含观察窗口）、maxBurst 与 latency（起止事件），用 scope 引用规格原文；微架构复用这份签收边界。' : ''}
 [红线] 全项目统一同步高有效复位 i_rst (always_ff @(posedge clk) if (i_rst))，禁 rst_n/异步复位。`,
       { agentType: 'algorithm-engineer', label: 'p1a-system-design', phase: 'Phase 1a 系统方案设计', modelTier: 'deep' });
+    if (systemFlow) reviewedLoadScope = (await systemGate('load')).loadScopeSha256;
     return result;
   },
 };
@@ -472,7 +504,11 @@ nodes.p1a_sys_design = {
 nodes.p1b_micro_arch = {
   deps: ['p1a_sys_design'],
   run: async (ctx) => {
-    _requireUserCheckpoint('system-review', 'Review the six P1a design documents against the system checklist before microarchitecture.');
+    _requireUserCheckpoint('system-review', 'Review the P1a system boundary before microarchitecture.'+
+      (systemFlow ? ' loadScopeSha256='+reviewedLoadScope : ''));
+    const loadSignoff = args?.checkpoints?.['system-review']?.loadScopeSha256;
+    if (systemFlow && loadSignoff !== reviewedLoadScope && (loadSignoff !== undefined || args?.confirmAllCheckpoints !== true))
+      throw new Error('[WorkflowCheckpoint:system-review] Review current loadScopeSha256='+reviewedLoadScope);
     const sysDesign = ctx.p1a_sys_design?.data || '';
     const sysHint = String(sysDesign).slice(0, 400);
     const sysEvidence = sysHint ? [{id:'p1a-summary',ref:'06_doc/system_context.md',summary:sysHint}] : [{id:'p1a-summary',ref:'06_doc/system_context.md'}];
@@ -490,9 +526,11 @@ nodes.p1b_micro_arch = {
       () => modelStep(`Phase 1b 微架构-逻辑 (${modules.join(', ') || '项目默认'}) — 满足 gate-checklist-p1b.md:
 - B1 06_doc/architecture_tradeoff.md: ≥2 架构(并行/折叠/串行)四维定量对比(面积/延迟/吞吐/Fmax)
 - B2 06_doc/resource_budget_tracking.md: DSP/LUT/BRAM 逐级预估与预算核对
+${systemFlow ? '形成 06_doc/hdl-design-profile.json、06_doc/simulation-profile.json 和 p3-plan.json 的 systemEvidence。在 fieldSources 登记关键字段的生产端与消费端。参照 system-signoff.md 核对物理资源探针、签收工况、测量方式、独立参考与预定系统测试。' : ''}
+${args?.productRelease === true ? '在设计 profile 的 releaseTarget 登记 scope=board、产品封装顶层 top、完整器件 part 和 P4 严格签收回执路径 strictReceipt。与批准的 Vivado board/route 作业核对后提交 design-review。' : ''}
 - B3 06_doc/timing_estimate.md: 组合级数、关键路径与流水插入策略
 - B4 审 06_doc/interface_contract.md: 握手可综合、反压可行、输出均可由实际输入/本地存储推导(禁靠 scoreboard 补输入)、统一同步高有效 i_rst
-- B5 06_doc/verification_strategy.md + var/workflow/p3-plan.json (记 strategySha256、modules 场景 ID、interfaceContractSha256；缺失来源退回 design-review)
+- B5 写 06_doc/verification_strategy.md、var/workflow/p3-plan.json。按 hdl-coding/system-signoff.md 填 strategySha256、modules 场景、interfaceContractSha256、observations、leafTiming。取点有歧义先问工程师，P2 后绑定参考摘要。
 - B6 06_doc/clock_domain.md: 时钟域图、CDC 方案与异步 FIFO 深度`,
         { agentType: 'logic-engineer', label: 'p1b-logic-arch', phase: 'Phase 1b 微架构设计', modelTier: 'deep' },
         { required: { modules }, evidence: sysEvidence }),
@@ -505,6 +543,7 @@ nodes.p1b_micro_arch = {
       throw new Error(`❌ architecture.yaml 校验失败:\n   ${archGate.failures.join('\n   ')}\n   P1b 未产出微架构文件, 请确保写入 06_doc/architecture.yaml`);
     }
     log('✅ architecture.yaml 存在 (字段完整性告警见门禁输出)');
+    if (systemFlow) reviewedSystemScope = (await systemGate('design')).scopeSha256;
 
     // ── 压缩保留块: Phase 1 架构 ──────────────────────────
     log('');
@@ -544,8 +583,13 @@ nodes.cp_design_review = {
   run: async () => {
     _requireUserCheckpoint(
       'design-review',
-      '请审查 06_doc/ 下的系统方案 (A1-A6) 与微架构产出 (architecture.yaml / pipeline_diagram.md / B1-B6), 按 gate-checklist-p1a.md 与 gate-checklist-p1b.md 核对。'
+      '请审查 06_doc/ 下的系统方案与微架构。' + (systemFlow ? ' 同次确认带上 systemScopeSha256='+reviewedSystemScope : '')
     );
+    if (systemFlow) {
+      const signed = args?.checkpoints?.['design-review']?.systemScopeSha256;
+      if (signed !== reviewedSystemScope && (releaseTarget || signed !== undefined || args?.confirmAllCheckpoints !== true))
+        throw new Error('[WorkflowCheckpoint:design-review] Review current systemScopeSha256='+reviewedSystemScope);
+    }
     log('✅ [检查点] design-review 已确认 — 进入定点量化/TB 阶段');
     return 'design-review confirmed';
   },
@@ -588,7 +632,7 @@ nodes.p3_tb_build = {
       : '';
     return modelStep(`Phase 3 编写 Testbench (${modules.join(', ') || '项目默认'}):
 1. 唯一 02_sim/<mod>/tb_<mod>.sv (已有则原地覆盖): 含 SVA 握手断言、反压/帧界覆盖、$dumpvars、读 02_sim/tv/<mod>_tv.txt 自动 scoreboard 比对。
-2. 对比脚本 02_sim/check_<mod>.py: 比对 02_sim/<mod>_out.txt 与 golden 向量并输出 02_sim/check_results/<mod>.json。${inlineProbeHint}`,
+2. 对比脚本 02_sim/check_<mod>.py: 比对已签收算法取点，按 system-signoff.md 导出每个端口的有效事务及摘要到 check_results/<mod>.json 的 observations。需要叶级 OOC 时提供 leafTiming 原生报告与输入摘要。${inlineProbeHint}`,
       { agentType: 'logic-engineer', label: 'p3-tb', phase: 'Phase 3 TB+向量生成', modelTier: 'standard' },
       { required: { modules, mode: liteMode ? 'lite' : 'full' }, evidence: archEv });
   },
@@ -648,6 +692,7 @@ async function verifyRtlReadiness() {
       || JSON.stringify(readyJson.rtlReady) !== JSON.stringify(moduleOrder)) {
     throw new Error('RTL prerequisites: ' + (ready.failures || []).join('; '));
   }
+  if (systemFlow) registeredSystemJobs = (await systemGate('vectors')).registrySha256;
   return readyJson;
 }
 
@@ -671,11 +716,10 @@ nodes.p4_rtl = {
       // ── Stage 1: RTL 编码 ──────────────────────────────────────────────────
       async (mod) => {
         await modelStep(
-          `RTL 编码: ${mod} -> 01_src/00_hdl/${mod}/${mod}.sv (原地覆盖，禁变体；TB: 02_sim/${mod}/tb_${mod}.sv)
-1. 严格按 06_doc/architecture.yaml 流水/FSM/位宽与已核验 P2 舍入编码，make lint/compile 通过。
-2. UG949 推断防退化: BRAM 读/输出寄存器、DSP 内部流水、SRL 链禁加复位且禁多扇出，无效数据由带 i_rst 的 valid 屏蔽并标 "// [复位豁免]"；禁门控时钟与 NBA 左值函数下标。`,
+          `原地写 01_src/00_hdl/${mod}/${mod}.sv，TB 见 02_sim/${mod}/tb_${mod}.sv。按 06_doc/architecture.yaml 流水、FSM、位宽和 P2 舍入，过 make lint/compile。
+UG949：BRAM 读/输出寄存器、DSP 内部流水、SRL 链禁复位和多扇出。i_rst 复位 valid 屏蔽无效数据，标 "// [复位豁免]"。禁门控时钟及 NBA 左值函数下标。`,
           { agentType: 'logic-engineer', affinityKey: `rtl-${mod}`, label: `rtl-code-${mod}`, phase: 'Phase 4 RTL编码', modelTier: 'standard' },
-          {required:{module:mod,signedInterface,hardLimits:resourceLimits,authorization:'仅本模块 RTL；不得改变已签收接口或验收工况。'},
+          {required:{module:mod,signedInterface,hardLimits:resourceLimits,authorization:'仅本模块 RTL，遵守签收接口及工况。'},
            evidence:[{id:'design',ref:'06_doc/interface_contract.md'},{id:'verification',ref:`var/workflow/p3/${mod}.json`}] }
         );
         return { mod, stage1: 'done' };
@@ -936,6 +980,14 @@ nodes.p5_top_integration = {
     const gateResult = ctx.p45_evidence_gate?.data || {};
     const isTrusted = gateResult.pass === true;
     const modList = modules;
+    if (systemFlow) {
+      try { await systemGate('integration'); }
+      catch (error) {
+        if (!/missing, empty or outside project: var\/workflow\/simulation-preflight\.json/i.test(error.message)) throw error;
+        await modelStep('按已签收 profile 准备实际顶层、仿真清单和短探针，执行小例程并记录；此步骤禁止启动长仿真或 Vivado 实现。参考工作流 system-signoff.md。', {agentType:'logic-engineer',label:'p5-prepare',phase:'Phase 5 顶层准备'});
+        await systemGate('integration');
+      }
+    }
 
     log(`[Phase 5] 多 Agent 发散聚合: 接口/数据通路/Golden/时序 → 合成`);
     log(`  证据门禁: ${isTrusted ? '✅ 通过' : '⚠️ 状态未知'}`);
@@ -943,7 +995,7 @@ nodes.p5_top_integration = {
 
     // ── 单模块确定性快速集成 (无跨模块级联接线时免除 5 路冗余评审) ──
     let synthesis = '';
-    if (modList.length === 1 && hasExplicitAction('single-top')) {
+    if (!systemFlow && modList.length === 1 && hasExplicitAction('single-top')) {
       const singleTop = await workflowAction({kind:'single-top',projectRoot,label:'p5-single-top',modules:modList});
       if (singleTop?.ok === true) {
         synthesis = JSON.stringify({overall:'pass',issues:[],root_cause:'none',fix_suggestion:'none'});
@@ -1043,6 +1095,7 @@ ${synthesis.slice(0, 1500)}
         { agentType: 'logic-engineer', label: 'p5-fix', phase: 'Phase 5 顶层集成' }
       ) || '');
 
+      if (systemFlow) await systemGate('integration');
       // 修复验证
       const verifyFix = String(await modelStep(
         `[修复验证] 验证顶层修复是否生效。
@@ -1061,6 +1114,7 @@ ${fixOut.slice(0, 1000)}
       const verifyFixVerdict = _parseStrictJsonObject(verifyFix);
       const verifyFixPass = verifyFixVerdict?.pass === true && verifyFixVerdict?.evidence_ok === true;
       if (!verifyFixPass) throw new Error('Phase 5 top integration fix unverified: ' + (verifyFixVerdict?.reason || 'missing evidence'));
+      if (systemFlow) acceptedP5 = await systemGate('result');
       return '顶层修复经全链验证通过: ' + String(verifyFixVerdict.reason || '');
     } else {
       log('  ✅ 顶层分析通过, 无需修复');
@@ -1076,6 +1130,7 @@ ${fixOut.slice(0, 1000)}
     log('=== 保留块结束 ===');
     log('');
 
+    if (systemFlow) acceptedP5 = await systemGate('result');
     return synthesis;
   },
 };
@@ -1085,16 +1140,19 @@ nodes.p6_regression = {
   run: async (ctx) => {
     const top = ctx.p5_top_integration?.data || '';
     if (hasAction('regression')) {
-      const receipt = await workflowAction({kind:'regression',projectRoot,label:'p6-regression',modules,fresh:true});
+      const receipt = await workflowAction({kind:'regression',projectRoot,label:'p6-regression',modules,fresh:true,
+        ...(systemFlow ? {systemCases:acceptedP5.cases,p5Digest:acceptedP5.evidenceSha256,registryDigest:registeredSystemJobs} : {})});
       if (receipt?.executed !== true || receipt.verified !== true || receipt.ok !== true || !receipt.evidencePath ||
           !Number.isInteger(receipt.compared_points) || receipt.compared_points <= 0 || receipt.coverageComplete !== true) {
         throw new Error('Full regression unverified: ' + (receipt?.reason || 'missing comparison or coverage evidence'));
       }
+      if (systemFlow) await systemGate('regression', ['--modules',modules.join(','),'--p5-digest',acceptedP5.evidenceSha256]);
       return receipt;
     }
     const result = await modelStep(`执行 HDL 工作流 Phase 6: 回归覆盖率
 
 顶层集成: ${String(top).slice(0, 400)}
+${systemFlow ? '执行已登记的系统场景；按 system-signoff.md 将逐场景原生日志、命中数、入口摘要 '+registeredSystemJobs+' 与 P5 摘要 '+acceptedP5.evidenceSha256+' 落入 var/workflow/p6/regression.json。' : ''}
 
 任务:
 1. 检查 Makefile 是否有 compile/sim/regress 目标
@@ -1108,6 +1166,10 @@ nodes.p6_regression = {
        使用 eda-detect 检测可用工具链。
 
 输出: regress 全绿 (或真实编译/仿真日志)`, { agentType: 'logic-engineer', label: 'p6-regression', phase: 'Phase 6 回归覆盖率' });
+    if (systemFlow) {
+      const evidence = await systemGate('regression', ['--modules',modules.join(','),'--p5-digest',acceptedP5.evidenceSha256]);
+      return {evidencePath:'var/workflow/p6/regression.json',regressionSha256:evidence.regressionSha256};
+    }
     return result;
   },
 };
@@ -1118,7 +1180,7 @@ nodes.p6_regression = {
 // 本节点跑真工具拿报告; 无 Vivado 环境时如实降级为 skipped, 不允许把静态推断写成结论。
 
 nodes.p6b_vivado_check = {
-  deps: ['p5_top_integration'],
+  deps: systemFlow ? ['p5_top_integration','p6_regression','p7_review'] : ['p5_top_integration'],
   run: async () => {
     const VIVADO_SCHEMA = {
       type: 'object',
@@ -1146,7 +1208,8 @@ nodes.p6b_vivado_check = {
       : `目标器件: 未由 args.part 指定 — 先从 03_xdc/*.xdc、04_prj/ 工程或 06_doc/ 中找器件型号; 仍找不到就只跑到 rtlcheck 阶段 (它也需要 -part, 可用同系列任一型号做方法学检查并在 skip_reason 里注明)。`;
 
     const localVivado = hasAction('vivado');
-    const res = localVivado ? await workflowAction({kind:'vivado',projectRoot,label:'p6b-vivado-check',part:fpgaPart,modules}) :
+    const res = localVivado ? await workflowAction({kind:'vivado',projectRoot,label:'p6b-vivado-check',part:fpgaPart,modules,system:systemFlow,
+      ...(releaseTarget ? {releaseTarget} : {})}) :
       await agent(`执行 HDL 工作流 Phase 6b: Vivado 综合体检 (证据收集, 不做判定改写)
 
 项目根: ${projectRoot}
@@ -1187,8 +1250,8 @@ ${partHint}
 - resources                ← synth 段的 {lut, ff, bram, uram, dsp, srl, control_sets}
 - critical / errors        ← rtlcheck 与 synth 两段 critical / error 之和
 - blocking_items           ← 顶层 blocking[] + 步骤 3 发现的推断失败项
-- waived_items             ← 各阶段 waived[] (如未绑引脚的 NSTD-1/UCIO-1, 如实带回但不算阻断)
-- skipped_reports          ← 顶层同名字段 (本机 Vivado 版本不支持而跳过的报告, 不算失败)
+- waived_items             ← 各阶段 waived[]，带回 OOC 或板级适用范围及依据
+- skipped_reports          ← 顶层同名字段，必需报告缺失或为空会阻断对应阶段
 - summary_json             ← flow_summary.json 完整文本
 你不做通过/不通过的最终裁决, 只如实搬运证据。`,
       { agentType: 'logic-engineer', label: 'p6b-vivado-check', phase: 'Phase 6b Vivado 综合体检', schema: VIVADO_SCHEMA }
@@ -1249,13 +1312,13 @@ ${partHint}
         `\n   完整证据: ${evidencePath}` +
         `\n   处理指引: methodology/DRC 违规家族对照见 ug949-rtl-methodology.md §8.1;` +
         ` 推断失败见 §4; 复位豁免细则见 vivado-synthesis-ug901.md §5.1。` +
-        `\n   修完后可从检查点续跑, 不必重综合: vivado_flow.tcl -from opt -to route`
+        `\n   结构或约束改变后重新综合；同一检查点重试前核对失败路径族和候选停止条件。`
       );
     }
 
     log('✅ [Phase 6b] Vivado 综合体检通过 (无 Critical/Error, 时序满足)');
     const report = {top:raw.top,part:raw.part,ok:raw.ok,stages_run:stages};
-    for (const key of ['tool','vivado_version','aborted','constrained','io_constrained','report_dir']) {
+    for (const key of ['tool','vivado_version','aborted','mode','constrained','io_constrained','report_dir']) {
       if (raw[key] !== undefined) report[key] = raw[key];
     }
     if (Array.isArray(raw.blocking)) report.blocking = raw.blocking;
@@ -1268,7 +1331,12 @@ ${partHint}
       }
     }
     if (Array.isArray(raw.skipped_reports) && raw.skipped_reports.length) report.skipped_reports = raw.skipped_reports;
-    return {pass:true,toolAvailable:true,evidencePath,report};
+    if (systemFlow && !localVivado) {
+      const {physical} = await systemGate('physical');
+      if (physical.top !== raw.top || physical.part !== raw.part || physical.stage !== timedStage ||
+          physical.wns !== wns || physical.whs !== whs) throw new Error('Vivado summary differs from checked reports');
+    }
+    return {pass:true,toolAvailable:true,evidencePath,report,nativeScope:localVivado ? res.nativeScope : null};
   },
 };
 
@@ -1346,10 +1414,21 @@ nodes.p8_report = {
 nodes.verifier = {
   deps: ['p8_report'],
   run: async (ctx) => {
+    if (systemFlow && !liteMode) await systemGate('regression',['--modules',modules.join(','),'--p5-digest',acceptedP5.evidenceSha256]);
     const report = ctx.p8_report?.data || '';
     const gateResult = ctx.p45_evidence_gate?.data || {};
 
     const synthesis = ctx.p6b_vivado_check?.data || {};
+    if (releaseTarget) {
+      const physical = synthesis.report;
+      const board = releaseTarget.scope === 'board';
+      if (!acceptedP5 || synthesis.pass !== true || synthesis.nativeScope !== releaseTarget.scope ||
+          physical?.top !== releaseTarget.top || physical.part !== releaseTarget.part || !physical.stages_run?.includes('route') ||
+          (board ? physical.io_constrained !== true : physical.mode !== 'ooc' || physical.constrained !== true))
+        throw new Error('Signed '+releaseTarget.scope+' requires matching native routed top, device and constraints');
+      releaseEligible = board;
+      coreOocEligible = !board;
+    }
     const required = {modules,mode:liteMode ? 'lite' : 'full',hardLimits:resourceLimits,
       signedInterface:args?.checkpoints?.['design-review']?.interfaceContractSha256 ?? null,
       moduleComparisons:(gateResult.fileCheck || []).map(row=>({module:row.module,points:row.compared_points,passed:row.pass})),
@@ -1501,12 +1580,12 @@ try {
   throw new Error(`Verifier output must be valid JSON. parse_error=${e.message}; raw=${String(verifierOutput).slice(0, 500)}`);
 }
 
-if (parsedVerifier.pass) {
+if (parsedVerifier?.pass === true && !(parsedVerifier.missing?.length)) {
   log(`✅ Verifier: 通过 — ${parsedVerifier.reason || ''}`);
 } else {
-  log(`❌ Verifier: 不通过 — ${parsedVerifier.reason || ''}`);
-  if (parsedVerifier.missing) log(`缺失: ${parsedVerifier.missing.join(', ')}`);
-  throw new Error(`Verifier failed: ${parsedVerifier.reason || 'missing pass=true'}`);
+    log(`❌ Verifier: 不通过 — ${parsedVerifier?.reason || ''}`);
+  if (Array.isArray(parsedVerifier?.missing)) log(`缺失: ${parsedVerifier.missing.join(', ')}`);
+  throw new Error(`Verifier failed: ${parsedVerifier?.reason || 'missing pass=true'}`);
 }
 
 if (stdModules.length > 0) {
@@ -1527,4 +1606,6 @@ return {
     highSecurity: highSecModules,
   },
   verifier: parsedVerifier,
+  releaseEligible,
+  coreOocEligible,
 };

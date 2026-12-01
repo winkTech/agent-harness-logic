@@ -27,3 +27,13 @@ codex transport 子集：PreToolUse / PostToolUse / PreCompact / SessionStart / 
 ## 验证
 
 `--check` exit 0；四幕剧真机（①git push --force 拦截 ②/start 技能 ③SessionStart briefing ④loop-ctl --budget 2 退出）。
+
+## 指定签收区间的 token 核算
+
+在仓库根目录运行下例。将占位符替换为根对话 ID、完整的用户签收消息、含时区的截止时间。默认读取本机 Codex 会话目录，也可用 `--sessions` 指向包含根对话和全部子对话的归档。
+
+```powershell
+node hosts/codex/workflow-token-audit.cjs --root '<thread-id>' --marker '<完整的签收消息>' --until '<ISO-8601>'
+```
+
+输出列出签收所在文件和 UTC 时间，按根对话及递归子对话累加区间内已刷新的计数。相同时间和数值的重复计数只纳入一次。重复签收、缺失计数、无连续锚点的换卷或互相冲突的累计数会给出 `insufficient_evidence`、证据位置和退出码 1。缓存输入包含在总输入中，推理输出包含在总输出中。该命令只读，不折算费用。

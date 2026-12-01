@@ -126,3 +126,115 @@ test('consumer-scheduler wakes up on live SQLite backlog even when stale heartbe
     'live backlog >= maxBatch must wake up consumer after 60s backlog cooldown',
   );
 });
+
+test('detectEnvironment surfaces Antigravity enabled=false from config.json', (t) => {
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-doctor-cfg-'));
+  t.after(() => fs.rmSync(fakeHome, { recursive: true, force: true }));
+  const pluginDir = path.join(fakeHome, '.gemini', 'config', 'plugins', 'logical-paradox');
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginDir, 'plugin.json'), '{"name":"logical-paradox"}\n');
+  fs.writeFileSync(
+    path.join(fakeHome, '.gemini', 'config', 'config.json'),
+    JSON.stringify({ plugins: { 'logical-paradox': { enabled: false } } }),
+  );
+
+  const envReport = connectCli.detectEnvironment({ home: fakeHome, root: ROOT });
+  assert.equal(envReport.hosts.antigravity.installed, true);
+  assert.equal(envReport.hosts.antigravity.enabled, false);
+});
+
+test('OFDM 24h replay regressions: SV typedef static init, DSP cascade, datapath reset, and FPGA timing streak', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ofdm-fix-reg-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const scanner = require(path.join(ROOT, 'packs/fpga/engine/hdl-redline-scanner.cjs'));
+  const oracle = require(path.join(ROOT, 'core/engine/scripts/hooks/rtl-semantic-oracle.cjs'));
+  const hdlGate = require(path.join(ROOT, 'core/engine/scripts/hooks/hdl-gate.cjs'));
+  const watchdog = require(path.join(ROOT, 'core/engine/hooks/session/progress-watchdog.cjs'));
+
+  // 1. typedef variable inline static init is blocked, while wire/localparam/for(int i=0) pass
+  const buggySv = [
+    'module sync_coarse_metric(input logic i_clk, input logic signed [49:0] i_s0, output logic o_good);',
+    '  typedef logic signed [27:0] dc_sum_t;',
+    '  localparam int P_W = 28;',
+    '  wire dc_sum_t w_ok = dc_sum_t\'(i_s0);',
+    '  dc_sum_t w_d0 = dc_sum_t\'(i_s0);',
+    '  always_ff @(posedge i_clk) o_good <= (w_d0 == w_ok);',
+    'endmodule',
+  ].join('\n');
+  const scanRes = scanner.scanContent(buggySv, 'sync_coarse_metric.sv');
+  assert.equal(scanRes.ok, false);
+  assert.equal(scanRes.findings.filter((f) => f.rule === 'sv-var-decl-static-init').length, 1);
+
+  // 2. Single-cycle chained runtime multiplication triggers unguarded-dsp-cascade warning
+  const dspSv = [
+    'module ceq_fit(input logic i_clk, input logic signed [17:0] i_a, i_b, i_c, output logic signed [53:0] ro_p);',
+    '  always_ff @(posedge i_clk) ro_p <= i_a * i_b * i_c;',
+    'endmodule',
+  ].join('\n');
+  const dspRes = scanner.scanContent(dspSv, 'ceq_fit.sv');
+  assert.ok(dspRes.findings.some((f) => f.rule === 'unguarded-dsp-cascade'));
+
+  // 3. Pure BRAM / datapath module without reset does not spam reset-audit
+  const bramSv = [
+    'module tx_bb_ram(input logic i_clk, input logic i_we, input logic [7:0] i_addr, input logic [31:0] i_din, output logic [31:0] o_dout);',
+    '  (* ram_style = "block" *) logic [31:0] r_mem [0:255];',
+    '  logic [31:0] ro_dout;',
+    '  assign o_dout = ro_dout;',
+    '  always_ff @(posedge i_clk) begin',
+    '    if (i_we) r_mem[i_addr] <= i_din;',
+    '    ro_dout <= r_mem[i_addr];',
+    '  end',
+    'endmodule',
+  ].join('\n');
+  const oRes = oracle.analyzeRtl(bramSv, 'tx_bb_ram.sv');
+  assert.ok(!oRes.findings.some((f) => f.rule === 'reset-audit'));
+
+  // 4. Flat rtl/ directory still enforces Testbench-First on second new module unless sim/tb_<mod>.sv exists
+  const rtlDir = path.join(tmp, 'route_b', 'rtl');
+  const simDir = path.join(tmp, 'route_b', 'sim');
+  fs.mkdirSync(rtlDir, { recursive: true });
+  fs.mkdirSync(simDir, { recursive: true });
+  fs.writeFileSync(path.join(rtlDir, 'mod_a.sv'), 'module mod_a(input logic i_clk, output logic o_y); endmodule\n');
+  const modBPath = path.join(rtlDir, 'mod_b.sv');
+  const gBlock = hdlGate.evaluate({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Write',
+    tool_input: { file_path: modBPath, content: 'module mod_b(input logic i_clk, output logic o_y); assign o_y = i_clk; endmodule\n' },
+  });
+  assert.equal(gBlock.decision, 'block');
+  fs.writeFileSync(path.join(simDir, 'tb_mod_b.sv'), 'module tb_mod_b; endmodule\n');
+  const gAllow = hdlGate.evaluate({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Write',
+    tool_input: { file_path: modBPath, content: 'module mod_b(input logic i_clk, output logic o_y); assign o_y = i_clk; endmodule\n' },
+  });
+  assert.equal(gAllow.decision, 'allow');
+
+  // 5. Watchdog warns on 3rd failing Vivado OOC check even when interleaved xsim smoke passes
+  const wdState = path.join(tmp, 'wd-state.json');
+  const wdArch = path.join(tmp, 'wd-arch');
+  for (let round = 1; round <= 3; round++) {
+    watchdog.updateProgress({
+      hook_event_name: 'PostToolUse',
+      session_id: 's-timing',
+      cwd: tmp,
+      tool_name: 'Bash',
+      tool_input: { command: 'xsim tb_top --runall' },
+      tool_response: { exit_code: 0, stdout: 'SMOKE_OK=True\n' },
+    }, { stateFile: wdState, archiveDir: wdArch });
+    const vRes = watchdog.updateProgress({
+      hook_event_name: 'PostToolUse',
+      session_id: 's-timing',
+      cwd: tmp,
+      tool_name: 'Bash',
+      tool_input: { command: '.\\var\\workflow\\p6b\\native-vivado.ps1 -VivadoArgs @("-mode","batch")' },
+      tool_response: { exit_code: 0, stdout: '=== ALL_DONE any_fail=1 ===\n' },
+    }, { stateFile: wdState, archiveDir: wdArch });
+    if (round < 3) assert.equal(vRes.status, 'no_progress');
+    else {
+      assert.equal(vRes.status, 'warning');
+      assert.match(vRes.session.lastWarning, /fpga_timing_non_convergence_streak\(3\)/);
+    }
+  }
+});

@@ -146,11 +146,31 @@ function detectEnvironment(opts = {}) {
   const enabledPacks = resolveEnabledPacks({ root, packs: opts.packs });
 
   const agDir = path.join(home, '.gemini', 'config', 'plugins', 'logical-paradox');
+  const agInstalled = fs.existsSync(path.join(agDir, 'plugin.json'));
   let agSealed = false;
   try {
     const acl = require(path.join(root, 'core', 'engine', 'scripts', 'lib', 'plugin-acl.cjs'));
     if (fs.existsSync(agDir)) agSealed = Boolean(acl.isSealed(agDir));
   } catch { /* optional */ }
+
+  let agEnabled = agInstalled;
+  try {
+    const agConfigPath = path.join(home, '.gemini', 'config', 'config.json');
+    if (fs.existsSync(agConfigPath)) {
+      const agCfg = JSON.parse(fs.readFileSync(agConfigPath, 'utf8'));
+      const entry = agCfg?.plugins?.['logical-paradox'];
+      if (entry && typeof entry.enabled === 'boolean') agEnabled = entry.enabled;
+    }
+  } catch { /* optional */ }
+
+  let agDriftCount = 0;
+  if (agInstalled) {
+    try {
+      const agSync = require(path.join(root, 'hosts', 'antigravity', 'sync-from-claude.cjs'));
+      const check = agSync.checkAssets(agDir, null, { root, packs: opts.packs });
+      agDriftCount = Array.isArray(check?.drift) ? check.drift.length : 0;
+    } catch { /* optional */ }
+  }
 
   const hosts = {
     'claude-code': {
@@ -160,8 +180,10 @@ function detectEnvironment(opts = {}) {
     },
     antigravity: {
       detected: fs.existsSync(path.join(home, '.gemini')),
-      installed: fs.existsSync(path.join(agDir, 'plugin.json')),
+      installed: agInstalled,
+      enabled: agInstalled ? agEnabled : false,
       sealed: agSealed,
+      driftCount: agDriftCount,
       distReady: fs.existsSync(path.join(root, 'dist', 'antigravity-plugin', 'plugin.json')),
     },
     codex: {
@@ -308,7 +330,13 @@ function formatDoctorHuman(report) {
     '',
     'Hosts:',
     `  claude-code  detected=${report.hosts['claude-code'].detected}  dist=${report.hosts['claude-code'].distReady}  userSettings=${report.hosts['claude-code'].settingsExists}`,
-    `  antigravity  detected=${report.hosts.antigravity.detected}  installed=${report.hosts.antigravity.installed}  sealed=${report.hosts.antigravity.sealed}  dist=${report.hosts.antigravity.distReady}`,
+    `  antigravity  detected=${report.hosts.antigravity.detected}  installed=${report.hosts.antigravity.installed}  enabled=${report.hosts.antigravity.enabled}  sealed=${report.hosts.antigravity.sealed}  drift=${report.hosts.antigravity.driftCount}  dist=${report.hosts.antigravity.distReady}`,
+    ...(report.hosts.antigravity.installed && !report.hosts.antigravity.enabled
+      ? ['    [WARN] logical-paradox is installed but disabled in ~/.gemini/config/config.json (enable it in Antigravity Plugins Manager)']
+      : []),
+    ...(report.hosts.antigravity.driftCount > 0
+      ? [`    [WARN] Antigravity plugin has ${report.hosts.antigravity.driftCount} drifted asset(s); run: npm run antigravity:connect -- --refresh`]
+      : []),
     `  codex        detected=${report.hosts.codex.detected}  hooks=${report.hosts.codex.hooksExists}  dist=${report.hosts.codex.distReady}`,
     `  grok         detected=${report.hosts.grok.detected}  hooks=${report.hosts.grok.hooksExists}  dist=${report.hosts.grok.distReady}`,
     `  workbuddy    detected=${report.hosts.workbuddy.detected}  hooks=${report.hosts.workbuddy.hooksExists}`,

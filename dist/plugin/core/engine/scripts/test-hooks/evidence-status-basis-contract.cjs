@@ -120,6 +120,11 @@ function main() {
   // 8. 门禁判定与账本判定对同一输出必须同向
   for (const [stdout, expectOk] of [
     ['RESULT: PASS 370/370', true],
+    ['FEC_PARALLEL_PRODUCT_PASS rows=1985 reads=11760 bank_returns=8', true],
+    ['PORT_GRAPH_POLICY_PASS', true],
+    ['puts PORT_GRAPH_POLICY_PASS', false],
+    ['FEC_PARALLEL_PRODUCT_PASS_PENDING', false],
+    ['PORT_GRAPH_POLICY_PASS\nFEC_PARALLEL_PRODUCT_FAIL rows=1985', false],
     ['3 failed, 1 passed', false],
     ['', false],
     ['simulation finished at 1200 ns', false],
@@ -150,6 +155,24 @@ function main() {
     tool_response: { stdout: '2 passed', exit_code: 0, ...timing },
   });
   edit();
+  const beforeRun = command => verificationGate.evaluate({
+    hook_event_name: 'PreToolUse', tool_name: 'PowerShell', cwd: ROOT,
+    session_id: sessionId, tool_input: { command },
+  });
+  assert.equal(beforeRun('Get-FileHash -LiteralPath design.sv').decision, 'allow');
+  const progressLog = 'var/ofdm-018-resume/harness-full-native-1129.log';
+  const timestamp = `(Get-Item ${progressLog}).LastWriteTime.ToString('HH:mm:ss')`;
+  assert.equal(beforeRun(`Get-Content ${progressLog} -Tail 6\n${timestamp}\nGet-Content simulation.log -Tail 2`).reason, 'safe-command');
+  assert.equal(beforeRun("rg -n 'hook|--no-persist|PID' check_b4_fixed_snr.py | Select -Last 4").reason, 'safe-command');
+  assert.equal(beforeRun('Get-PSDrive C | Select-Object Free,Used').reason, 'safe-command');
+  assert.equal(beforeRun('Get-PSDrive C | Set-Content volume.txt').decision, 'block');
+  assert.equal(beforeRun('Get-PSDrive C > volume.txt').decision, 'block');
+  assert.equal(beforeRun(`${timestamp} | Set-Content snapshot.txt`).decision, 'block');
+  assert.equal(beforeRun('Select -First 4 > snapshot.txt').decision, 'block');
+  assert.equal(pending().length, 1, 'progress observations cannot settle a pending edit');
+  assert.equal(beforeRun('python -B tools/check_design.py').reason, 'verification-command');
+  assert.equal(beforeRun('python -B tools/generate_design.py').decision, 'block');
+  assert.equal(pending().length, 1, 'reading input hashes or starting a test cannot settle an edit');
   const previousResult = finish({ startedAt: new Date(clock - 2000).toISOString() });
   assert.equal(previousResult.verification.ok, true);
   assert.equal(previousResult.stateUpdated, false);

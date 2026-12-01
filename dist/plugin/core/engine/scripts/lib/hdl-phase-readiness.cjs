@@ -177,7 +177,13 @@ function checkVerification(root, mod, expectedModel) {
   const sources = localTestSources(root, [`02_sim/${mod}/tb_${mod}.sv`, `02_sim/check_${mod}.py`]);
   const required = [architecture, strategy, data.reference, ...sources, `02_sim/tv/${mod}_tv.txt`];
   const planPath = 'var/workflow/p3-plan.json';
+  if (data.vectorExport !== undefined) {
+    const exported = require('./hdl-vector-export.cjs').verifiedVectorOutputs(root,data.vectorExport,projectFile);
+    if (!data.vectorExport.outputs.includes('02_sim/tv/' + mod + '_tv.txt')) throw Error('P3 export omits consumer vector for ' + mod);
+    required.push(...Object.keys(exported));
+  }
   const plan = readRecord(root, planPath);
+  require('./hdl-module-contracts.cjs').checkModuleContract(root,mod,plan);
   const scenarios = plan?.modules?.[mod];
   if (!Array.isArray(scenarios) || !scenarios.length || !scenarios.every(s => typeof s === 'string' && s.trim())
       || new Set(scenarios).size !== scenarios.length || !data.hashes?.[strategy] || plan.strategySha256 !== data.hashes[strategy]) {

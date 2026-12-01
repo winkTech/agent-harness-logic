@@ -7,7 +7,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const {spawn, spawnSync} = require('node:child_process');
-const {atomicWriteJson} = require('./project-scope.cjs');
+const {atomicWriteJson,withFileLockSync} = require('./project-scope.cjs');
 
 const sha = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const digest = /^[a-f0-9]{64}$/;
@@ -15,6 +15,17 @@ const active = status => status === 'queued' || status === 'running';
 const clock = () => new Date().toISOString();
 const read = file => JSON.parse(fs.readFileSync(file,'utf8'));
 const write = (file, data) => atomicWriteJson(file,data,{retryBusyRename:true});
+const recoveryWait = new Int32Array(new SharedArrayBuffer(4));
+
+function live(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid,0); return true; }
+  catch (error) {
+    if (error.code === 'ESRCH') return false;
+    if (error.code === 'EPERM') return true;
+    throw error;
+  }
+}
 
 function location(stateDir, id) {
   if (!path.isAbsolute(stateDir) || !digest.test(id)) throw new Error('Expected absolute job directory and SHA-256 job ID');
@@ -62,23 +73,8 @@ function submitJob({stateDir,cwd,action,executable,args = [],inputDigest,attempt
   // Derive the output from the complete physical identity after hashing it.
   const evidencePath = evidenceScope && path.join(dir,'result','evidence.json');
   fs.mkdirSync(stateDir,{recursive:true,mode:0o700});
-  try { fs.mkdirSync(dir,{mode:0o700}); }
-  catch (error) {
-    if (error.code === 'EEXIST') {
-      const existing = readJob(stateDir,jobId);
-      if (!(recoverDead === true && ['lost','cancelled','timed_out'].includes(existing.status))) {
-        return {...existing,reused:true};
-      }
-      const archiveDir = path.join(stateDir,'dead-'+jobId.slice(0,16)+'-'+Date.now()+'-'+process.pid);
-      try { fs.renameSync(dir,archiveDir); }
-      catch (renameErr) { if (renameErr.code !== 'ENOENT') throw renameErr; }
-      try { fs.mkdirSync(dir,{mode:0o700}); }
-      catch (retryErr) {
-        if (retryErr.code === 'EEXIST') return {...readJob(stateDir,jobId),reused:true};
-        throw retryErr;
-      }
-    } else throw error;
-  }
+  const existing = reserveJob(stateDir,jobId,recoverDead);
+  if (existing) return existing;
   const receipt = {jobId,action,inputDigest,attempt,status:'queued',submittedAt:clock(),startedAt:null,finishedAt:null,
     exitCode:null,logPath:path.join(dir,'output.log')};
   if (evidencePath) receipt.evidencePath = evidencePath;
@@ -97,6 +93,35 @@ function submitJob({stateDir,cwd,action,executable,args = [],inputDigest,attempt
     worker.unref();
   } catch (error) { failedLaunch(error); }
   return {...readJob(stateDir,jobId),reused:false};
+}
+
+function reserveJob(stateDir,jobId,recoverDead) {
+  const dir = location(stateDir,jobId);
+  const deadline = Date.now()+6000;
+  for (;;) {
+    const entry = withFileLockSync(dir,() => {
+      try { fs.mkdirSync(dir,{mode:0o700}); return null; }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+      const old = {...readJob(stateDir,jobId),reused:true};
+      if (recoverDead !== true || !['lost','cancelled','timed_out'].includes(old.status)) return old;
+      // A lost supervisor can leave a tool writing to its original evidence path.
+      if (old.status==='lost' && (live(old.workerPid) || live(old.toolPid))) {
+        return {...old,recoveryPending:true,error:'Previous supervisor or tool is still running'};
+      }
+      const archive = path.join(stateDir,'dead-'+jobId.slice(0,16)+'-'+Date.now()+'-'+process.pid);
+      try { fs.renameSync(dir,archive); }
+      catch (error) {
+        if (process.platform !== 'win32' || !['EPERM','EBUSY','EACCES'].includes(error.code)) throw error;
+        return {...old,recoveryPending:true,error:'Previous job directory is busy: '+error.code};
+      }
+      fs.mkdirSync(dir,{mode:0o700});
+      return null;
+    },{syncLockToken:false});
+    if (!entry?.recoveryPending || Date.now() >= deadline) return entry;
+    // Release the reservation lock during the wait. Another client may have
+    // started the replacement by the next iteration.
+    Atomics.wait(recoveryWait,0,0,Math.min(100,deadline-Date.now()));
+  }
 }
 
 function readJob(stateDir,jobId) {
@@ -164,7 +189,7 @@ async function supervise(stateDir,jobId) {
   if (receipt.status !== 'queued' || receipt.jobId !== jobId) throw new Error('Job already claimed');
   const claim = path.join(dir,'supervisor');
   fs.closeSync(fs.openSync(claim,'wx',0o600));
-  let log, heartbeat, deadline, watcher;
+  let log, heartbeat, deadline, watcher, vivadoLease;
   try {
     const spec = read(path.join(dir,'request.json'));
     if (sha(spec) !== jobId) throw new Error('Job specification changed');
@@ -173,8 +198,28 @@ async function supervise(stateDir,jobId) {
     if (fs.existsSync(cancelFile)) { receipt.status='cancelled'; return; }
     Object.assign(receipt,{status:'running',workerPid:process.pid,startedAt:clock(),heartbeatAt:clock()});
     write(file,receipt);
+    if (spec.action === 'vivado') {
+      const pool = path.join(os.tmpdir(),'harness-eda-'+sha(os.homedir()).slice(0,16),'vivado.json');
+      receipt.admission = 'waiting';
+      while (!vivadoLease) {
+        if (fs.existsSync(cancelFile)) { receipt.status='cancelled'; return; }
+        if (withFileLockSync(pool,() => {
+          const previous = fs.existsSync(pool) && read(pool);
+          if (previous && (live(previous.owner) || live(previous.child))) return false;
+          write(pool,{owner:process.pid,jobId});
+          return true;
+        })) vivadoLease = pool;
+        else {
+          receipt.heartbeatAt = clock(); write(file,receipt);
+          await new Promise(resolve => setTimeout(resolve,1000));
+        }
+      }
+      receipt.admission='granted'; receipt.toolStartedAt=clock(); write(file,receipt);
+    }
     const child = spawn(spec.executable,spec.args,{cwd:spec.cwd,env:process.env,stdio:['ignore',log,log],shell:false,
       windowsHide:true,detached:process.platform !== 'win32'});
+    if (child.pid) { receipt.toolPid=child.pid; write(file,receipt); }
+    if (vivadoLease && child.pid) write(vivadoLease,{owner:process.pid,child:child.pid,jobId});
     let interruption;
     function stop(status) {
       if (interruption || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -204,6 +249,9 @@ async function supervise(stateDir,jobId) {
     Object.assign(receipt,{status:'failed',error:error.message});
   } finally {
     clearInterval(heartbeat); clearTimeout(deadline); watcher?.close();
+    if (vivadoLease) withFileLockSync(vivadoLease,() => {
+      if (fs.existsSync(vivadoLease) && read(vivadoLease).owner === process.pid) fs.unlinkSync(vivadoLease);
+    });
     if (log !== undefined) fs.closeSync(log);
     write(file,{...receipt,finishedAt:clock()});
   }

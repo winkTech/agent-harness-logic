@@ -27,7 +27,7 @@ const edaDetect = require('./eda-detect.cjs');
 const { checkArch, checkFixedPoint } = require('./hdl-evidence-gate.cjs') && {
   checkArch: require('./hdl-evidence-gate.cjs').checkArch,
 };
-const { checkFixedPoint: readinessFixedPoint, checkVerification } = require('./lib/hdl-phase-readiness.cjs');
+const { checkFixedPoint: readinessFixedPoint, checkVerification, projectFile } = require('./lib/hdl-phase-readiness.cjs');
 
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 
@@ -110,7 +110,7 @@ function discoverModuleInputs(projectRoot, mod) {
       break;
     }
   }
-  for (const rel of [`02_sim/check_${mod}.py`, `02_sim/tv/${mod}_tv.txt`]) {
+  for (const rel of [`02_sim/check_${mod}.py`, `02_sim/${mod}/check_${mod}.py`, `02_sim/tv/${mod}_tv.txt`]) {
     const abs = path.join(projectRoot, rel);
     if (fs.existsSync(abs) && fs.statSync(abs).isFile() && fs.statSync(abs).size > 0) extras.push(rel);
   }
@@ -213,12 +213,47 @@ function buildAutoAgentReceipts(modules = []) {
   return receipts;
 }
 
+function physicalOptions(scope = 'board', generics = []) {
+  if (!['board','ooc'].includes(scope)) throw new Error('Vivado scope must be board or ooc');
+  let entries = generics;
+  if (!Array.isArray(entries)) {
+    if (!entries || ![null,Object.prototype].includes(Object.getPrototypeOf(entries))) throw new Error('Expected a Vivado generic map or K=V array');
+    entries = Object.entries(entries).map(([key,value]) => {
+      if (!['number','string','boolean'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value))) {
+        throw new Error('Invalid Vivado generic value for '+key);
+      }
+      return key+'='+value;
+    });
+  }
+  const names = new Set();
+  for (const entry of entries) {
+    const pair = typeof entry === 'string' && /^([^=]+)=(.+)$/u.exec(entry);
+    if (!pair || !IDENT_RE.test(pair[1]) || /[\0\r\n]/.test(entry) || names.has(pair[1])) {
+      throw new Error('Invalid or repeated Vivado generic '+String(entry));
+    }
+    names.add(pair[1]);
+  }
+  return {scope,generics:[...entries]};
+}
+
 function buildAutoHostConfig(opts = {}) {
   const projectRoot = fs.realpathSync.native(path.resolve(opts.projectRoot || '.'));
   const modules = discoverModules(projectRoot, opts.modules);
   const toolchain = detectAutogenToolchain(opts);
   const xdcFiles = discoverXdcFiles(projectRoot);
   const stage = opts.stage === 'route' ? 'route' : 'synth';
+  let busSkewContract;
+  if (stage === 'route' && opts.busSkewContract !== undefined) {
+    const relative = posixRel(projectRoot,path.resolve(projectRoot,opts.busSkewContract));
+    if (!projectFile(projectRoot,relative)) {
+      throw new Error('Missing or out-of-project bus skew contract: '+relative);
+    }
+    busSkewContract = relative;
+  }
+  const synthReports = opts.synthReports;
+  if (synthReports !== undefined && (!['full','quick'].includes(synthReports) || (synthReports === 'quick' && stage !== 'synth'))) {
+    throw new Error('--synth-reports expects full or quick; quick requires --stage synth');
+  }
   const part = String(opts.part || '').trim();
   const selfScript = path.resolve(__dirname, 'hdl-host-autogen.cjs');
 
@@ -265,8 +300,20 @@ function buildAutoHostConfig(opts = {}) {
   }
   if (Object.keys(profiles.simulate).length === 0) delete profiles.simulate;
 
-  const allRtl = modules.flatMap((m) => discoverModuleInputs(projectRoot, m).rtl);
+  // Include the product wrapper and sibling instances even when they are not independent verification modules.
+  const allRtl = [];
+  for (const dir of ['01_src/00_hdl','rtl']) {
+    const base = path.join(projectRoot,dir);
+    if (!fs.existsSync(base)) continue;
+    for (const entry of fs.readdirSync(base,{recursive:true,withFileTypes:true})) {
+      if (entry.isFile() && /\.(?:svh?|vh?|vhdl?)$/i.test(entry.name))
+        allRtl.push(posixRel(projectRoot,path.join(entry.parentPath,entry.name)));
+    }
+  }
+  allRtl.sort();
   const topModule = opts.top || (modules.length === 1 ? modules[0] : (fs.existsSync(path.join(projectRoot, '01_src/00_hdl/top/top.sv')) ? 'top' : ''));
+  if (topModule && !IDENT_RE.test(topModule)) throw new Error('Invalid Vivado top '+topModule);
+  const {scope,generics} = physicalOptions(opts.scope,opts.generics);
   if (toolchain.vivado && part && topModule && allRtl.length > 0 && xdcFiles.length > 0) {
     profiles.vivado = {
       executable: process.execPath,
@@ -278,15 +325,22 @@ function buildAutoHostConfig(opts = {}) {
         '--top', topModule,
         '--part', part,
         '--stage', stage,
+        '--scope', scope,
+        ...generics.flatMap(g => ['--generic',g]),
+        ...(synthReports ? ['--synth-reports', synthReports] : []),
+        ...(busSkewContract ? ['--bus-skew-contract',busSkewContract] : []),
         '--sources', allRtl.join(','),
         '--xdc', xdcFiles.join(','),
       ],
-      inputs: [...new Set(allRtl)],
+      inputs: [...allRtl,...(busSkewContract ? [busSkewContract] : [])],
+      ...(busSkewContract ? {busSkewContract} : {}),
       constraints: xdcFiles,
       top: topModule,
+      scope,
+      generics,
       part,
       stage,
-      version: `autogen-vivado-v1:${toolchain.vivado.version}:${stage}`,
+      version: `autogen-vivado-v1:${toolchain.vivado.version}:${stage}${synthReports === 'quick' ? ':quick' : ''}`,
       tools: [{ executable: process.execPath, versionArgs: ['--version'], expectedVersion: process.version }],
       timeoutMs: opts.vivadoTimeoutMs ?? 3_600_000,
     };
@@ -300,7 +354,11 @@ function buildAutoHostConfig(opts = {}) {
     modules,
     part: part || null,
     stage,
+    top: topModule || null,
+    scope,
+    generics,
     xdcFiles,
+    ...(busSkewContract ? {busSkewContract} : {}),
     toolchain: {
       iverilog: toolchain.iverilog ? toolchain.iverilog.version : null,
       vivado: toolchain.vivado ? toolchain.vivado.version : null,
@@ -319,56 +377,74 @@ function runExecSim(values) {
   if (!evidencePath) throw new Error('HARNESS_WORKFLOW_EVIDENCE is required for --exec-sim');
   const mod = values.module;
   const top = values.top;
+  if (!IDENT_RE.test(mod) || !IDENT_RE.test(top)) throw new Error('invalid simulation module or top');
   const sources = String(values.sources || '').split(',').map((s) => s.trim()).filter(Boolean);
   const runDir = path.dirname(evidencePath);
   fs.mkdirSync(runDir, { recursive: true });
   const vvpBin = path.join(runDir, `${mod}.vvp`);
-
+  const finish = (reason, compared = 0, mismatches = null) => {
+    fs.writeFileSync(evidencePath, JSON.stringify({module:mod,status:reason ? 'FAIL' : 'PASS',
+      compared_points:compared,mismatches,first_fail_at:reason ? reason.slice(0,400) : null},null,2));
+    return reason ? 1 : 0;
+  };
+  const {nativeFailures} = require('./hdl-simulation-preflight.cjs');
   const incDirs = [...new Set(['01_src/00_hdl', '02_sim', ...sources.map((s) => path.dirname(s))])];
   const compileArgs = ['-g2012', ...incDirs.flatMap((d) => ['-I', d]), '-s', top, '-o', vvpBin, ...sources];
   const comp = spawnSync(values.iverilog, compileArgs, { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
-  if (comp.status !== 0) {
+  const compileProblems = nativeFailures((comp.stdout || '') + '\n' + (comp.stderr || ''), comp.status);
+  if (comp.error || compileProblems.length) {
     process.stderr.write(comp.stderr || comp.stdout || 'iverilog compile failed\n');
-    return comp.status || 1;
+    return finish(comp.error?.message || compileProblems.join('; '));
   }
-
-  const sim = spawnSync(values.vvp, [vvpBin], { encoding: 'utf8', windowsHide: true, timeout: 240_000 });
-  const combined = `${sim.stdout || ''}\n${sim.stderr || ''}`;
-  process.stdout.write(combined);
-
-  const checker = path.join(process.cwd(), '02_sim', `check_${mod}.py`);
+  const checker = [path.join('02_sim','check_' + mod + '.py'),path.join('02_sim',mod,'check_' + mod + '.py')]
+    .find(file => fs.existsSync(file));
   const checkJson = path.join(process.cwd(), '02_sim', 'check_results', `${mod}.json`);
-  if (fs.existsSync(checker)) {
-    const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
-    const chk = spawnSync(pyCmd, [checker], { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
-    process.stdout.write(`${chk.stdout || ''}${chk.stderr || ''}`);
-    if (fs.existsSync(checkJson)) {
-      const parsed = JSON.parse(fs.readFileSync(checkJson, 'utf8').replace(/^\uFEFF/, ''));
-      fs.writeFileSync(evidencePath, JSON.stringify({
-        module: mod,
-        status: chk.status === 0 && sim.status === 0 && parsed.status === 'PASS' ? 'PASS' : 'FAIL',
-        compared_points: Number(parsed.compared_points || 0),
-        mismatches: Number(parsed.mismatches ?? (parsed.status === 'PASS' ? 0 : 1)),
-        first_fail_at: parsed.first_fail_at ?? null,
-      }, null, 2));
-      return (chk.status === 0 && sim.status === 0 && parsed.status === 'PASS') ? 0 : 1;
+  const revision = () => {
+    const stat = fs.statSync(checkJson,{bigint:true,throwIfNoEntry:false});
+    return stat && [stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');
+  };
+  const simulate = () => {
+    const sim = spawnSync(values.vvp,[vvpBin],{encoding:'utf8',windowsHide:true,timeout:240_000});
+    const log = (sim.stdout || '') + '\n' + (sim.stderr || '');
+    process.stdout.write(log);
+    const problems = nativeFailures(log,sim.status);
+    const pts = log.match(/compared_points\s*[=:]\s*(\d+)|(\d+)\s+(?:points|vectors|samples|transactions)\s+(?:checked|compared|passed)/i);
+    const compared = pts ? Number(pts[1] || pts[2]) : 0;
+    const errors = [...log.matchAll(/(?:mismatches|errors|failures)\s*[=:]\s*(\d+)|(\d+)\s+(?:mismatches|errors|failures)\b(?!\s*[:=])/gi)]
+      .map(match => Number(match[1] || match[2]));
+    const mismatches = errors.length ? Math.max(...errors) : null;
+    if (sim.error || problems.length || mismatches > 0 || /\bFAIL(?:ED)?\b/.test(log)) {
+      return finish(sim.error?.message || problems[0] || 'native scoreboard failed',compared,mismatches);
     }
-  }
-
-  const ptsMatch = combined.match(/compared_points\s*[=:]\s*(\d+)|(\d+)\s+(?:points|vectors|samples|transactions)\s+(?:checked|compared|passed)/i);
-  const errMatch = combined.match(/(\d+)\s+(?:mismatches|errors|failures)/i);
-  const mismatches = errMatch ? Number(errMatch[1]) : (sim.status === 0 && /\bPASS(?:ED)?\b/.test(combined) ? 0 : 1);
-  const compared = ptsMatch ? Number(ptsMatch[1] || ptsMatch[2]) : (mismatches === 0 && sim.status === 0 ? 1 : 0);
-  const pass = sim.status === 0 && mismatches === 0 && compared > 0 && !/\b(?:FAIL|FATAL|ERROR)\b/.test(combined.replace(/\b0\s+(?:errors|failures|mismatches)\b/gi, ''));
-
-  fs.writeFileSync(evidencePath, JSON.stringify({
-    module: mod,
-    status: pass ? 'PASS' : 'FAIL',
-    compared_points: compared,
-    mismatches,
-    first_fail_at: pass ? null : (combined.split(/\r?\n/).find((l) => /fail|mismatch|error/i.test(l)) || 'simulation failed').slice(0, 200),
-  }, null, 2));
-  return pass ? 0 : (sim.status || 1);
+    if (checker) {
+      const before = revision();
+      const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
+      const chk = spawnSync(pyCmd,[checker],{encoding:'utf8',windowsHide:true,timeout:120_000});
+      const checkedLog = (chk.stdout || '') + '\n' + (chk.stderr || '');
+      process.stdout.write(checkedLog);
+      const diagnostic = nativeFailures(checkedLog,chk.status);
+      if (chk.error || diagnostic.length) return finish('checker: ' + (chk.error?.message || diagnostic[0]));
+      const current = revision();
+      if (!current || before === current) return finish('checker produced no fresh comparison receipt');
+      let parsed;
+      try { parsed = JSON.parse(fs.readFileSync(checkJson,'utf8').replace(/^\uFEFF/,'')); }
+      catch { return finish('checker produced invalid comparison JSON'); }
+      if (!parsed || (parsed.module !== undefined && parsed.module !== mod)
+          || !Number.isSafeInteger(parsed.compared_points) || parsed.compared_points <= 0) return finish('invalid checker module or comparison count');
+      const count = parsed.mismatches ?? (parsed.status === 'PASS' ? 0 : null);
+      if (parsed.status !== 'PASS' || count !== 0) return finish(String(parsed.first_fail_at || 'checker comparison failed'),parsed.compared_points,count);
+      return finish(null,parsed.compared_points,0);
+    }
+    if (!Number.isSafeInteger(compared) || compared <= 0 || (mismatches === null && !/\bPASS(?:ED)?\b/.test(log))) {
+      return finish('missing positive native comparison evidence',compared,mismatches);
+    }
+    return finish(null,compared,0);
+  };
+  if (!checker) return simulate();
+  // Legacy checkers publish per-module shared artifacts. Serialize their simulation
+  // and checker together so another workflow cannot supply this invocation's receipt.
+  const {withFileLockSync} = require('./lib/project-scope.cjs');
+  return withFileLockSync(checkJson,simulate,{staleMs:400_000});
 }
 
 function runExecVivado(values) {
@@ -380,27 +456,45 @@ function runExecVivado(values) {
 
   const sources = String(values.sources || '').split(',').map((s) => path.resolve(s.trim())).filter(Boolean);
   const xdcs = String(values.xdc || '').split(',').map((s) => path.resolve(s.trim())).filter(Boolean);
+  const filelist = path.join(runDir,'vivado_sources.f');
+  fs.writeFileSync(filelist,sources.map(name => path.resolve(name).replace(/\\/g,'/')).join('\n')+'\n');
+  const tclPath = name => process.platform === 'win32' ? name.replace(/\\/g,'/') : name;
+  const {scope,generics} = physicalOptions(values.scope,values.generic);
   const tclArgs = [
     '-mode', 'batch', '-nojournal', '-nolog',
-    '-source', values.tcl,
+    '-source', tclPath(values.tcl),
     '-tclargs',
     '-top', values.top,
     '-part', values.part,
+    '-mode', scope === 'ooc' ? 'ooc' : 'default',
+    ...generics.flatMap(g => ['-generic',g]),
     '-to', values.stage || 'synth',
-    '-out', outDir,
-    ...sources.flatMap((f) => ['-src', f]),
-    ...xdcs.flatMap((f) => ['-xdc', f]),
+    ...(values['synth-reports'] ? ['-synth-reports', values['synth-reports']] : []),
+    ...(values.stage === 'route' && values['bus-skew-contract'] ?
+      ['-bus-skew-contract', tclPath(path.resolve(values['bus-skew-contract']))] : []),
+    '-out', tclPath(outDir),
+    '-filelist', tclPath(filelist),
+    ...xdcs.flatMap((f) => ['-xdc-file', tclPath(f)]),
   ];
 
   const isBat = process.platform === 'win32' && /\.(?:bat|cmd)$/i.test(values.vivado);
+  if (isBat && [values.vivado,...tclArgs].some(arg => /[%!^"&|<>\r\n]/.test(arg)))
+    throw new Error('Vivado batch launcher cannot safely represent this path or option');
+  const summaryFile = path.join(outDir, 'rpt', 'flow_summary.json');
+  // Only publish a summary produced by this invocation when a caller reuses a run directory.
+  fs.rmSync(summaryFile,{force:true});
+  fs.rmSync(evidencePath,{force:true});
   const res = isBat
     ? spawnSync('cmd.exe', ['/d', '/s', '/c', `"${[values.vivado, ...tclArgs].map((a) => `"${a}"`).join(' ')}"`], {
-      encoding: 'utf8', windowsHide: true, timeout: 3_600_000,
+      encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true, timeout: 3_600_000,
+      // Some Windows service/desktop hosts omit this normally inherited
+      // variable. AMD's loader checks it before launching the application.
+      env: process.arch === 'x64' && !process.env.PROCESSOR_ARCHITECTURE
+        ? { ...process.env, PROCESSOR_ARCHITECTURE: 'AMD64' } : process.env,
     })
     : spawnSync(values.vivado, tclArgs, { encoding: 'utf8', windowsHide: true, timeout: 3_600_000 });
 
   process.stdout.write(`${res.stdout || ''}\n${res.stderr || ''}`);
-  const summaryFile = path.join(outDir, 'rpt', 'flow_summary.json');
   if (fs.existsSync(summaryFile)) {
     const parsed = JSON.parse(fs.readFileSync(summaryFile, 'utf8').replace(/^\uFEFF/, ''));
     parsed.report_dir = 'vivado_out/rpt';
@@ -418,7 +512,12 @@ function renderHostModuleSource(opts) {
       projectRoot: opts.projectRoot,
       modules: opts.modules,
       part: opts.part,
+      top: opts.top,
+      scope: opts.scope,
+      generics: opts.generics,
       stage: opts.stage,
+      synthReports: opts.synthReports,
+      busSkewContract:opts.busSkewContract,
     }, null, 2)});`,
     'module.exports = {',
     '  profiles: built.profiles,',
@@ -438,7 +537,11 @@ function main(argv = process.argv.slice(2)) {
       modules: { type: 'string' },
       part: { type: 'string' },
       top: { type: 'string' },
+      scope: { type: 'string' },
+      generic: { type: 'string', multiple: true },
       stage: { type: 'string' },
+      'synth-reports': { type: 'string' },
+      'bus-skew-contract': {type:'string'},
       'write-host': { type: 'string' },
       json: { type: 'boolean', default: false },
       'exec-sim': { type: 'boolean', default: false },
@@ -458,7 +561,7 @@ function main(argv = process.argv.slice(2)) {
   if (values['exec-vivado']) return runExecVivado(values);
 
   if (values.help) {
-    console.log('Usage: node core/engine/scripts/hdl-host-autogen.cjs --project <dir> [--modules a,b] [--part xc7...] [--stage synth|route] [--write-host <out.cjs>] [--json]');
+    console.log('Usage: node core/engine/scripts/hdl-host-autogen.cjs --project <dir> [--modules a,b] [--top top] [--part xc7...] [--scope board|ooc] [--generic K=V ...] [--stage synth|route] [--synth-reports full|quick] [--bus-skew-contract <json>] [--write-host <out.cjs>] [--json]');
     return 0;
   }
 
@@ -469,7 +572,11 @@ function main(argv = process.argv.slice(2)) {
     modules,
     part: values.part,
     top: values.top,
+    scope: values.scope,
+    generics: values.generic,
     stage: values.stage,
+    synthReports: values['synth-reports'],
+    busSkewContract: values['bus-skew-contract'],
   });
 
   if (values['write-host']) {
@@ -479,7 +586,12 @@ function main(argv = process.argv.slice(2)) {
       projectRoot,
       modules: built.summary.modules,
       part: values.part,
+      top: values.top,
+      scope: values.scope,
+      generics: values.generic,
       stage: values.stage,
+      synthReports: values['synth-reports'],
+      busSkewContract: values['bus-skew-contract'],
     }), 'utf8');
     built.summary.writtenHostFile = outPath;
   }

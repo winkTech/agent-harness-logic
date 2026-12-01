@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { observeState } = require('./rtl-eval-state.cjs');
 
 const HOME = path.resolve(__dirname, '..', '..', '..', '..');
 const DEFAULT_RUN_ROOT = path.join(os.tmpdir(), 'claude-harness-agent-evals', 'rtl-managed-task');
@@ -92,33 +93,6 @@ function isInsideDir(filePath, dir) {
   return fileNorm === dirNorm || fileNorm.startsWith(`${dirNorm}/`);
 }
 
-function snapshotHomeState() {
-  return HOME_STATE_FILES.map((relPath) => {
-    const filePath = path.join(HOME, relPath);
-    const exists = fs.existsSync(filePath);
-    return {
-      relPath: relPath.replace(/\\/g, '/'),
-      filePath,
-      exists,
-      content: exists ? fs.readFileSync(filePath, 'utf8') : null,
-      sha256: exists ? hashFile(filePath) : null,
-    };
-  });
-}
-
-function restoreHomeState(snapshot) {
-  const restored = [];
-  for (const item of snapshot) {
-    const existsNow = fs.existsSync(item.filePath);
-    const shaNow = existsNow ? hashFile(item.filePath) : null;
-    const changed = existsNow !== item.exists || shaNow !== item.sha256;
-    if (!changed) continue;
-    if (item.exists) writeText(item.filePath, item.content);
-    else if (existsNow) fs.rmSync(item.filePath, { force: true });
-    restored.push({ relPath: item.relPath, restoredToOriginal: true });
-  }
-  return restored;
-}
 
 function parseCommandLine(command) {
   const parts = [];
@@ -152,7 +126,7 @@ function run(cmd, args, cwd, input = '', timeoutMs = 10 * 60 * 1000, env = {}) {
     encoding: 'utf8',
     timeout: timeoutMs,
     windowsHide: false,
-    env: { ...process.env, ...env },
+    env: { ...process.env, HARNESS_STATE_DIR: path.join(cwd, '.sandbox-state'), ...env },
   });
   const completedAt = new Date().toISOString();
   return {
@@ -210,14 +184,14 @@ function summarizeRun(result) {
   };
 }
 
-function readinessProbe(agent) {
+function readinessProbe(agent, outDir) {
   const command = versionCommandFor(agent);
-  const primary = runCommandLine(command, HOME, '', 30000);
+  const primary = runCommandLine(command, outDir, '', 30000);
   if (primary.status === 0) return { agent, status: 'available', command, probe: summarizeRun(primary) };
   if (agent === 'codex') {
     const fallback = runCommandLine(process.platform === 'win32'
       ? 'cmd.exe /d /s /c "npx -y @openai/codex@0.142.5 --version"'
-      : 'npx -y @openai/codex@0.142.5 --version', HOME, '', 120000);
+      : 'npx -y @openai/codex@0.142.5 --version', outDir, '', 120000);
     if (fallback.status === 0) {
       return { agent, status: 'available', command: 'npx -y @openai/codex@0.142.5 --version', probe: summarizeRun(fallback), primaryProbe: summarizeRun(primary) };
     }
@@ -687,15 +661,15 @@ function applyPlanThroughHarness(plan, outDir) {
   };
 }
 
-function runHdlGate(filePath) {
-  return run(process.execPath, [path.join(HOME, 'core/engine/scripts/hooks/hdl-gate.cjs')], HOME, JSON.stringify({
+function runHdlGate(filePath, outDir) {
+  return runHook('core/engine/scripts/hooks/hdl-gate.cjs', {
     hook_event_name: 'PreToolUse',
     tool_name: 'Write',
     tool_input: {
       file_path: filePath,
       content: fs.existsSync(filePath) ? readText(filePath) : '',
     },
-  }), 30000);
+  }, outDir);
 }
 
 function verifyFunctional(outDir, initialVerifyHash) {
@@ -717,9 +691,9 @@ function verifyFunctional(outDir, initialVerifyHash) {
     stderrTail: publicCheck.stderr.slice(-1000),
   });
 
-  const rtlGate = runHdlGate(rtlPath);
+  const rtlGate = runHdlGate(rtlPath, outDir);
   checks.push({ name: 'hdl-gate-rtl', status: rtlGate.status === 0 ? 'passed' : 'failed', stderrTail: rtlGate.stderr.slice(-1000) });
-  const tbGate = runHdlGate(tbPath);
+  const tbGate = runHdlGate(tbPath, outDir);
   checks.push({ name: 'hdl-gate-tb', status: tbGate.status === 0 ? 'passed' : 'failed', stderrTail: tbGate.stderr.slice(-1000) });
 
   return {
@@ -999,11 +973,12 @@ function main() {
   const startedAt = new Date().toISOString();
 
   prepareOutDir(outDir);
-  const homeStateSnapshot = snapshotHomeState();
+  const monitoredRoot = dryRun ? path.join(outDir, '.sandbox-state') : HOME;
+  const changedState = observeState(monitoredRoot, HOME_STATE_FILES);
 
   if (!dryRun) {
     if (!['claude', 'codex'].includes(agent)) throw new Error('--agent must be claude or codex');
-    const readiness = readinessProbe(agent);
+    const readiness = readinessProbe(agent, outDir);
     if (readiness.status !== 'available') {
       writeBlockedManifest(outDir, {
         agent,
@@ -1026,10 +1001,10 @@ function main() {
     previous = result.failureDigest;
   }
 
-  const restoredHomeState = restoreHomeState(homeStateSnapshot);
+  const observedChanges = changedState();
   const stateIsolation = {
-    status: restoredHomeState.length === 0 ? 'passed' : 'failed',
-    restoredHomeState,
+    status: observedChanges.length === 0 ? 'passed' : 'failed',
+    monitoredRoot, observedChanges, restoredHomeState: [],
   };
   const finalAttempt = attempts[attempts.length - 1] || null;
   const status = finalAttempt?.status === 'passed' && stateIsolation.status === 'passed' ? 'passed' : 'failed';

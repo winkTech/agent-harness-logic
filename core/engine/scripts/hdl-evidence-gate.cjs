@@ -61,6 +61,15 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--project-root') out.projectRoot = argv[++i] || '.';
     else if (a === '--arch') out.arch = true;
+    else if (a === '--system-phase') {
+      out.systemPhase = argv[++i];
+      if (!['load','design','vectors','integration','result','regression','physical'].includes(out.systemPhase))
+        return {error:'unknown system phase'};
+    }
+    else if (a === '--p5-digest') {
+      out.p5Digest = argv[++i];
+      if (!/^[a-f0-9]{64}$/.test(out.p5Digest || '')) return {error:'expected P5 SHA-256'};
+    }
     else if (a === '--golden') out.golden = true;
     else if (a === '--checklist') {
       out.checklist = argv[++i];
@@ -112,7 +121,8 @@ function parseArgs(argv) {
   if ((out.rtlReady || out.fixedPoint) && (!out.modules.length || out.modules.some(mod => !/^[A-Za-z_][A-Za-z0-9_$]*$/.test(mod)))) {
     return { error: 'phase readiness requires --modules with explicit HDL identifiers' };
   }
-  if (!out.arch && !out.golden && !out.checklist && !out.vivadoSummary && !out.redlines && out.modules.length === 0) {
+  if (out.p5Digest && out.systemPhase !== 'regression') return {error:'--p5-digest requires regression'};
+  if (!out.systemPhase && !out.arch && !out.golden && !out.checklist && !out.vivadoSummary && !out.redlines && out.modules.length === 0) {
     return { error: 'nothing to check: pass --arch, --redlines, --vivado-summary and/or --modules a,b,c' };
   }
   return out;
@@ -260,12 +270,13 @@ function checkModule(projectRoot, mod) {
     return entry;
   }
   const points = Number(data.compared_points || 0);
-  if (!(points > 0)) {
+  if (!Number.isSafeInteger(points) || points <= 0) {
     entry.reason = `compared_points=${data.compared_points ?? 0} — comparison script likely never executed`;
     return entry;
   }
 
   const sha256File = (abs) => crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+  const verifiedInputs = new Set();
   if (data.hashes && typeof data.hashes === 'object' && !Array.isArray(data.hashes)) {
     for (const [rel, expected] of Object.entries(data.hashes)) {
       const target = projectFile(projectRoot, rel);
@@ -273,6 +284,7 @@ function checkModule(projectRoot, mod) {
         entry.reason = `stale evidence: input digest mismatch for ${rel}`;
         return entry;
       }
+      verifiedInputs.add(rel);
     }
   }
 
@@ -288,6 +300,7 @@ function checkModule(projectRoot, mod) {
     `02_sim/tb_${mod}.sv`,
     `02_sim/tb_${mod}.v`,
     `02_sim/check_${mod}.py`,
+    `02_sim/${mod}/check_${mod}.py`,
     `02_sim/tv/${mod}_tv.txt`,
   ];
   const modHdlDir = path.join(projectRoot, '01_src', '00_hdl', mod);
@@ -315,14 +328,34 @@ function checkModule(projectRoot, mod) {
       return entry;
     }
   }
-  for (const rel of expandLocalSources(projectRoot, existingRels)) {
+  const runtimeInputs = expandLocalSources(projectRoot, existingRels);
+  if (data.vectorExport !== undefined) {
+    try {
+      const exported = require('./lib/hdl-vector-export.cjs').verifiedVectorOutputs(projectRoot,data.vectorExport,projectFile);
+      const moduleVector = '02_sim/tv/' + mod + '_tv.txt';
+      if (existingRels.includes(moduleVector) && !data.vectorExport.outputs.includes(moduleVector)) {
+        throw Error('native export does not bind consumed module vector: ' + moduleVector);
+      }
+      for (const rel of [...runtimeInputs,...Object.keys(exported)]) {
+        if (!verifiedInputs.has(rel)) throw Error('missing consumer hash: ' + rel);
+      }
+    } catch (error) { entry.reason = 'vector export: ' + error.message; return entry; }
+  }
+  for (const rel of runtimeInputs) {
     const abs = projectFile(projectRoot, rel);
-    if (abs && fs.statSync(abs).mtimeMs > stat.mtimeMs) {
+    if (abs && !verifiedInputs.has(rel) && fs.statSync(abs).mtimeMs > stat.mtimeMs) {
       entry.reason = `stale evidence: ${rel} modified after check_results/${mod}.json — re-run simulation`;
       return entry;
     }
   }
 
+  try {
+    const planName='var/workflow/p3-plan.json';
+    const plan=projectFile(projectRoot,planName);
+    const preparation=projectFile(projectRoot,'var/workflow/p3/'+mod+'.json');
+    if (preparation && (!plan || JSON.parse(readTextNoBom(preparation)).hashes?.[planName]!==sha256File(plan))) throw Error('missing or stale P3 module contract for '+mod);
+    if (plan) require('./lib/hdl-module-contracts.cjs').checkModuleContract(projectRoot,mod,JSON.parse(readTextNoBom(plan)),data,runtimeInputs);
+  } catch(error){entry.reason=error.message;return entry;}
   entry.pass = true;
   entry.compared_points = points;
   entry.max_error_lsb = data.max_error_lsb ?? 0;
@@ -532,6 +565,10 @@ function main() {
   }
 
   const report = { gate: 'hdl-evidence-gate', version: 1, projectRoot: path.resolve(opts.projectRoot).replace(/\\/g, '/'), ok: true, failures: [] };
+  if (opts.systemPhase) {
+    report.system = require('./lib/hdl-system-evidence.cjs').checkSystemPhase(opts.projectRoot, opts.systemPhase, opts);
+    report.failures.push(...report.system.failures);
+  }
   if (opts.checklist) {
     try { report.checklist = checklistInventory(opts.checklist); }
     catch (err) { report.failures.push(err.message); }
@@ -575,7 +612,7 @@ function main() {
       }
       if (!report.failures.length) report.rtlReady = opts.modules;
     }
-  } else if (opts.modules.length > 0) {
+  } else if (!opts.systemPhase && opts.modules.length > 0) {
     report.modules = opts.modules.map(mod => checkModule(opts.projectRoot, mod));
     for (const m of report.modules) {
       if (!m.pass) {
@@ -607,13 +644,13 @@ function main() {
   }
 
   report.ok = report.failures.length === 0;
-  if (!opts.golden && !opts.rtlReady && !opts.fixedPoint && !opts.checklist && !opts.vivadoSummary && !opts.redlines) recordPhaseDelivery(report, opts);
+  if (!opts.systemPhase && !opts.golden && !opts.rtlReady && !opts.fixedPoint && !opts.checklist && !opts.vivadoSummary && !opts.redlines) recordPhaseDelivery(report, opts);
 
   console.log(JSON.stringify(report, null, 2));
   console.log(report.ok ? 'RESULT: PASS' : 'RESULT: FAIL');
   process.exit(report.ok ? 0 : 1);
 }
 
-if (require.main === module) main();
-
 module.exports = { checkArch, checkModule, checkGolden, checkVivadoSummary, checkRedlines, parseArgs, recordPhaseDelivery, checklistInventory };
+
+if (require.main === module) main();

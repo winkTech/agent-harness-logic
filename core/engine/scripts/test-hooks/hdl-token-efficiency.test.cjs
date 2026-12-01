@@ -9,6 +9,7 @@ const path = require('node:path');
 
 const { runHdlWorkflow } = require('../run-hdl-workflow.cjs');
 const { AGENT_BUDGETS, getMaxChars, resolveWorkflowModelTier } = require('../agent-context-budget.cjs');
+const systemFixture = require('./fixtures/hdl-benchmark-system.cjs');
 
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
@@ -93,7 +94,17 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
   });
 
   const planRel = 'var/workflow/p3-plan.json';
+  const observations = {};
+  const leafTiming = {};
+  for (const mod of modules) {
+    const file='07_mat/'+mod+'-stage.json';
+    json(file,{stage:'increment',lanes:['word'],samples:[{id:0,values:[2]}]});
+    observations[mod]=[{port:'o_y',stage:'increment',lanes:['word'],mode:'transaction',reference:{file,sha256:hashes([file])[file]}}];
+    leafTiming[mod]={required:false,reason:'Benchmark leaf is one registered increment.'};
+  }
   json(planRel, {
+    observations,leafTiming,
+    ...(modules.length > 1 ? {systemEvidence:{full:'32 consecutive inputs through both adders'}} : {}),
     strategySha256: sha(fs.readFileSync(path.join(root, stratRel))),
     modules: Object.fromEntries(modules.map((m) => [m, ['normal', 'boundary']])),
   });
@@ -136,6 +147,7 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
     });
   }
 
+  if (modules.length > 1) systemFixture.install(root);
   // Hermetic tool runner script for simulate / golden / regression / vivado
   const runnerPath = path.join(path.dirname(root), 'hermetic-eda.cjs');
   fs.writeFileSync(runnerPath, [
@@ -146,6 +158,7 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
     "const mode = process.argv[2];",
     "const mod = process.argv[3];",
     "const out = process.env.HARNESS_WORKFLOW_EVIDENCE;",
+    'const frozenSystem = require('+JSON.stringify(require.resolve('./fixtures/hdl-benchmark-system.cjs'))+');',
     "const stateFile = process.env.SIM_FAIL_STATE_FILE || '';",
     "if (mode === 'golden') {",
     "  const entryBytes = fs.readFileSync('07_mat/ref_model.m');",
@@ -169,15 +182,20 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
     "    fs.writeFileSync(out, JSON.stringify({ module: mod, status: 'FAIL', compared_points: 16, mismatches: 3, first_fail_at: 'sample 0 mismatch' }));",
     "    process.exit(1);",
     "  }",
-    "  fs.writeFileSync(out, JSON.stringify({ module: mod, status: 'PASS', compared_points: 16, mismatches: 0, max_error_lsb: 0 }));",
+    "  const file='02_sim/'+mod+'-observation.json';",
+    "  const capture=JSON.stringify({port:'o_y',lanes:['word'],samples:[{id:0,values:[2]}]});",
+    "  fs.writeFileSync(file,capture);",
+    "  fs.writeFileSync(out, JSON.stringify({ module: mod, status: 'PASS', compared_points: 16, mismatches: 0, max_error_lsb: 0, observations:{o_y:{file,sha256:crypto.createHash('sha256').update(capture).digest('hex')}} }));",
     "  process.exit(0);",
     "}",
     "if (mode === 'reg') {",
     "  const mods = mod.split(',');",
+    "  if (mods.length > 1) { frozenSystem.runRegression(process.cwd(),out,mods); process.exit(0); }",
     "  fs.writeFileSync(out, JSON.stringify({ status: 'PASS', compared_points: 32, mismatches: 0, modules: mods, cases: { full: { status: 'PASS', compared_points: 32 } } }));",
     "  process.exit(0);",
     "}",
     "if (mode === 'vivado') {",
+    "  if (mod === 'bench_top') { frozenSystem.replayPhysical(out); process.exit(0); }",
     "  fs.writeFileSync(out, JSON.stringify({",
     "    tool: 'vivado_flow', vivado_version: '2023.1', top: mod, part: 'xc7a35t', ok: true, aborted: false, constrained: true,",
     "    stages_run: ['rtlcheck', 'synth'], blocking: [],",
@@ -219,6 +237,11 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
       tools,
     },
   };
+  if (modules.length > 1) {
+    Object.assign(profiles.vivado,{args:[runnerPath,'vivado','bench_top'],inputs:systemFixture.inputs,
+      top:'bench_top',part:systemFixture.part,scope:'ooc'});
+    profiles.regression.inputs = systemFixture.inputs;
+  }
   if (withGolden) {
     profiles.golden = {
       executable: process.execPath,
@@ -296,7 +319,7 @@ test('5-scenario benchmark achieves >=45% dispatch & token reduction over 0.1.7 
     const res = await runHdlWorkflow({
       args: {
         modules,
-        part: 'xc7a35t',
+        part: seeded.profiles.vivado.part,
         confirmAllCheckpoints: true,
         ...(withGolden ? { goldenBaseline: seeded.goldenBaseline } : {}),
       },

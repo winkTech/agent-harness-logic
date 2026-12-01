@@ -55,8 +55,15 @@ function readTaskProjectRoot() {
   try {
     if (!fs.existsSync(TASK_FILE)) return '';
     const raw = fs.readFileSync(TASK_FILE, 'utf8');
-    const match = raw.match(/^\s*(?:project_root|workspace_root|root|cwd)\s*:\s*["']?([^"'\r\n#]+)["']?/mi);
-    return match ? match[1].trim() : '';
+    const value = raw.match(/^[ \t]*(?:project_root|workspace_root|root|cwd)[ \t]*:[ \t]*(.*)$/mi)?.[1].trim() || '';
+    const quoted = /^('(?:[^']|'')*'|"(?:[^"\\]|\\.)*")(?:\s+#.*)?$/.exec(value);
+    if (quoted) {
+      const scalar = quoted[1];
+      if (scalar.startsWith("'")) return scalar.slice(1,-1).replaceAll("''", "'");
+      try { return JSON.parse(scalar); } catch { return scalar.slice(1,-1); }
+    }
+    // A hash inside an unquoted path is data. A YAML comment starts at a separation space.
+    return value.startsWith('#') ? '' : value.replace(/\s+#.*$/, '').trim();
   } catch {
     return '';
   }

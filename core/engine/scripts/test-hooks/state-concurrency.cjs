@@ -230,10 +230,11 @@ if (mode === 'counter') {
   const isolatedState = JSON.parse(fs.readFileSync(hookRuntimeFile, 'utf8'));
   assert.equal(isolatedState.keep, true);
   assert.equal(typeof isolatedState.lastIsolationCheck?.isIsolated, 'boolean');
-  await runNode([frustrationPath, '还是不行'], { env: hookStateEnv });
+  const feedback = await runNode([frustrationPath, '还是不行'], { env: hookStateEnv });
   const frustratedState = JSON.parse(fs.readFileSync(hookRuntimeFile, 'utf8'));
   assert.equal(frustratedState.keep, true);
-  assert.equal(frustratedState.failureCount, 1);
+  assert.equal(JSON.parse(feedback.stdout).trigger, 'keyword');
+  assert.equal(frustratedState.failureCount, 0);
 
   const compactRuntimeFile = path.join(tempRoot, 'compact-runtime.json');
   const compactLogFile = path.join(tempRoot, 'compaction.log');

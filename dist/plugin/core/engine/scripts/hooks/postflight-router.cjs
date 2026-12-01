@@ -369,10 +369,16 @@ function watchdogResult(payload, value) {
     };
   }
   if (['warning', 'frozen_notice', 'frozen_escalation_required', 'bypassed'].includes(value?.status)) {
+    const streak = value?.session?.lastWarning;
+    const diag = streak && value.status === 'warning' ? `${value.status}:${streak}` : value.status;
+    const extra = streak && streak.startsWith('fpga_timing_non_convergence_streak')
+      ? '[progress-watchdog] 3+ consecutive FPGA synthesis/timing checks failed to close timing. Read synth_setup_families.tsv and check endpoint coverage, timing per module and logic/route split before retrying.'
+      : '';
     return {
       source: 'progress-watchdog',
       decision: 'warn',
-      diagnostics: [value.status],
+      diagnostics: [diag],
+      ...(extra ? { hookSpecificOutput: { additionalContext: extra } } : {}),
     };
   }
   return { source: 'progress-watchdog', decision: 'allow', diagnostics: [] };
@@ -443,6 +449,10 @@ async function route(payload, injected = {}) {
   }
 
   if (isSuccess && WRITE_TOOLS.has(toolKey)) {
+    const edited = payload.tool_input?.file_path ?? payload.tool_input?.filePath ?? payload.tool?.input?.file_path;
+    if (typeof edited === 'string' && /\.(?:sv|v)$/i.test(edited)) {
+      await invoke(results, 'hdl-gate', () => require('./hdl-gate.cjs').evaluate(payload,{filePath:edited}));
+    }
     verificationResult = await invoke(
       results, 'verification-gate', () => deps.verificationGate.evaluate(payload),
     );
@@ -472,8 +482,9 @@ async function route(payload, injected = {}) {
     );
   }
 
+  let watchdogOut = null;
   if ((isSuccess || isFailure) && (WRITE_TOOLS.has(toolKey) || SHELL_TOOLS.has(toolKey))) {
-    await invoke(
+    watchdogOut = await invoke(
       results,
       'progress-watchdog',
       () => deps.progressWatchdog.updateProgress(payload, {
@@ -490,6 +501,12 @@ async function route(payload, injected = {}) {
   if (isFailure) {
     const memory = await invoke(results, 'cross-link-memory', () => deps.crossLinkMemory.evaluatePayload(payload));
     additionalContext = memoryContext(memory);
+  }
+  const timing=results.find(r=>r.source==='hdl-gate');
+  if(timing?.diagnostics.length)additionalContext=[additionalContext,...timing.diagnostics.map(d=>d.message??d)].filter(Boolean).join('\n');
+  const wdContext = memoryContext(watchdogOut);
+  if (wdContext) {
+    additionalContext = [additionalContext, wdContext].filter(Boolean).join('\n\n');
   }
 
   return {

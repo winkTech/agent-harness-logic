@@ -44,13 +44,14 @@ const MODES = ['根因分析', '第一性原理', '减法', '搜索优先', '倒
 // 于是每条后续提示都被注入"已连续失败 3 次, 强制切换到根因分析"。
 // 真实的工具失败证据来自 runtime_events 的 tool_fail (见 realFailureStreak),
 // 不需要也不应该靠在自然语言里猜技术词。
+const wrongFeedback = /^\s*wrong(?:\s+(?:answer|result|output|again))?(?=\s*[,!.?，。！？]|\s*$)|\b(?:is|was|are|were|looks?|seems?|that's|it's|you're|got (?:it|this|that))\s+(?:(?:still|completely)\s+)?wrong\b(?!-)/i;
 const FRUSTRATION_PATTERNS = [
   // 中文
   /不对/i, /又错/i, /还是不行/i, /再试试/i, /换一种/i, /卡住/i, /绕圈/i,
   /没解决/i, /没用/i, /不行/i, /不对啊/i, /怎么还/i, /重来/i, /重新做/i,
   /不对呀/i, /还没好/i, /不行啊/i,
   // English
-  /not working/i, /still broken/i, /wrong/i, /try again/i, /nope/i,
+  /not working/i, /still broken/i, wrongFeedback, /try again/i, /nope/i,
   /doesn't work/i, /stuck/i, /useless/i, /same error/i,
 ];
 
@@ -60,7 +61,7 @@ const FAILURE_STREAK_WINDOW_MS = 30 * 60 * 1000;
 const REPEAT_THRESHOLD = 2;
 
 const MODE_SUGGESTIONS = [
-  { patterns: [/不对/i, /又错/i, /还是不行/i, /wrong/i, /still broken/i], mode: '根因分析', reason: '检测到结果不符预期，需要 5-Why 追查根因' },
+  { patterns: [/不对/i, /又错/i, /还是不行/i, wrongFeedback, /still broken/i], mode: '根因分析', reason: '检测到结果不符预期，需要 5-Why 追查根因' },
   { patterns: [/再试试/i, /换一种/i, /卡住/i, /绕圈/i, /stuck/i, /try again/i], mode: '搜索优先', reason: '当前路径未产生进展，需要先搜索同类方案再判断' },
   { patterns: [/太复杂/i, /精简/i], mode: '减法', reason: '检测到复杂度信号，优先删除而非增加' },
   { patterns: [/从用户/i, /预期/i], mode: '倒推', reason: '涉及用户体验决策，从终态倒推' },
@@ -219,6 +220,19 @@ function realFailureStreak(opts = {}) {
   }
 }
 
+function toolFailureCount(state) {
+  // Older versions counted prompt keywords in the shared tool-failure history.
+  // A count restarting at one marks a new epoch. Preserve unattributed entries.
+  let failures = state?.failureCount || 0;
+  const history = state?.failureHistory || [];
+  for (let i=history.length-1, count=failures; i>=0 && count>0; i--,count--) {
+    const entry = history[i];
+    if (entry?.count !== count) break;
+    if (entry.trigger && entry.suggestedMode) failures--;
+  }
+  return failures;
+}
+
 function checkToolFailure(state, opts = {}) {
   // ── 真实失败流优先: 同一指纹重复 ≥2 次 → 按停止规则强制换方法 ────────
   const streak = opts.streak || realFailureStreak(opts);
@@ -235,6 +249,7 @@ function checkToolFailure(state, opts = {}) {
   }
 
   if (!state) return null;
+  state = {...state, failureCount:toolFailureCount(state)};
 
   // ── 降级检测: 如果最近 5 次工具调用全部成功 → 复位 failureCount ────
   const recentCalls = (state.toolCalls || []).slice(-5);
@@ -339,7 +354,7 @@ function evaluateSignal(input, deps = {}, context = {}) {
     const trigger = failureSignal.evidence === 'tool_fail-events'
       ? 'repeated-failure-signature'
       : 'failure-count';
-    const count = failureSignal.streak?.repeats ?? state?.failureCount ?? 0;
+    const count = failureSignal.streak?.repeats ?? toolFailureCount(state);
     emitModeSignal('mode_switch', {
       mode: failureSignal.mode,
       trigger,
@@ -361,7 +376,7 @@ function evaluateSignal(input, deps = {}, context = {}) {
       instruction: isForce
         ? `【强制模式切换】${failureSignal.streak
             ? `同一失败重复 ${failureSignal.streak.repeats} 次 (指纹 ${failureSignal.streak.fingerprint})`
-            : `failureCount=${state?.failureCount || 0}`}。立即切换到 ${failureSignal.mode} 模式。${failureSignal.suggestReset ? '当前 session 上下文可能已污染，建议保存进度后 /compact。' : ''}`
+            : `failureCount=${count}`}。立即切换到 ${failureSignal.mode} 模式。${failureSignal.suggestReset ? '当前 session 上下文可能已污染，建议保存进度后 /compact。' : ''}`
         : failureSignal.deEscalate
           ? '【自动降级】检测到连续成功，复位 failureCount 并切回闭环模式。'
           : `【模式切换建议】考虑切换到 ${failureSignal.mode} 模式以适应当前进展。`,
@@ -370,19 +385,6 @@ function evaluateSignal(input, deps = {}, context = {}) {
 
   const result = detect(input);
   if (!result.frustrated) return null;
-  if (state && canPersist) {
-    state = mutateState((current) => {
-      current.failureCount = (current.failureCount || 0) + 1;
-      current.failureHistory = current.failureHistory || [];
-      current.failureHistory.push({
-        count: current.failureCount,
-        at: new Date().toISOString(),
-        trigger: result.matches[0],
-        suggestedMode: result.suggestion?.mode,
-      });
-      return current;
-    });
-  }
   emitModeSignal('mode_switch', {
     mode: result.suggestion.mode,
     trigger: 'keyword',

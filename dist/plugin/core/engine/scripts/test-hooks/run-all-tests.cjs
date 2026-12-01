@@ -2462,7 +2462,8 @@ const ASSET_TEST_SUITES = [
   // 跨包判据: 每个包的 TB 与自己的 RTL 用同一套约定互相印证, 两边一起错也照样全绿。
   // 2026-08-09 实测抓到两例 (TX/RX 导频值相反、RX 不施加逐符号极性), 两件已认证资产
   // 串起来 CPE 直接失效而各自 22 门全过。MATLAB 缺席时显式 SKIP 计数, 不当成通过。
-  ['跨包链路判据', 'test-chain-contracts.cjs'],
+  // The MATLAB child owns a 900 s timeout and still has to publish its verdict.
+  ['跨包链路判据', 'test-chain-contracts.cjs', 915000],
 ];
 for (const entry of ASSET_TEST_SUITES) {
   const [label, script, timeoutMs] = entry;
@@ -2518,6 +2519,16 @@ const AUDIT_REMEDIATION_CONTRACTS = [
   ['workflow context and usage', 'workflow-context-contract.test.cjs', 30000],
   ['HDL authorized tool actions', 'hdl-workflow-host.test.cjs', 60000],
   ['HDL production workflow entry', 'run-hdl-workflow.test.cjs', 60000],
+  ['HDL signed design and vectors', 'hdl-design-preflight.test.cjs', 60000],
+  ['HDL issue contracts #33-38', 'hdl-issue-contracts.test.cjs', 60000],
+  ['HDL long simulation preflight', 'hdl-simulation-preflight.test.cjs', 60000],
+  ['HDL statement nesting', 'hdl-logic-analyzer.test.cjs', 15000],
+  ['HDL physical admission', 'hdl-physical-preflight.test.cjs', 60000],
+  ['HDL native route retries', 'hdl-route-retries.test.cjs', 120000],
+  ['HDL Windows Vivado launcher', 'hdl-vivado-launcher.test.cjs', 300000],
+  ['HDL system acceptance', 'hdl-system-signoff.test.cjs', 60000],
+  ['HDL per-module vector invalidation', 'hdl-vector-export.test.cjs', 60000],
+  ['workflow session token audit', 'workflow-token-audit.test.cjs', 60000],
   ['controlled gate bypass', 'gate-bypass-contract.test.cjs', 30000],
   ['risk-adaptive policy', 'risk-policy-contract.cjs', 30000],
   ['golden protection contract', 'golden-protection-contract.test.cjs', 30000],
@@ -2568,7 +2579,7 @@ const AUDIT_REMEDIATION_CONTRACTS = [
   ['claude host closure contract', 'claude-host-closure-contract.test.cjs', 120000],
   ['cross-host consistency contract', 'cross-host-consistency-contract.test.cjs', 300000],
   ['workbuddy render target', 'render-workbuddy-contract.test.cjs', 30000],
-  ['plugin distribution and release pins', 'plugin-dist-contract.test.cjs', 120000],
+  ['plugin distribution and release pins', 'plugin-dist-contract.test.cjs', 360000],
   ['consumer startup scheduler', 'consumer-scheduler-contract.test.cjs', 30000],
   ['claude code plugin manifest', 'plugin-manifest-contract.test.cjs', 300000],
   ['harness state root and migration', 'harness-state-contract.test.cjs', 60000],
@@ -3048,6 +3059,26 @@ define('RTLLongTaskEval', 'rtl-long-task-eval.cjs dry-run passes hidden RTL chec
     pass: manifest.status === 'passed' && checks['hidden-rtl-contract'] === 'passed' && checks['hdl-gate'] === 'passed',
     detail: `status=${manifest.status} hidden=${checks['hidden-rtl-contract']} hdl=${checks['hdl-gate']}`,
   };
+});
+
+define('RTLLiveTaskEval', 'external gate updates survive concurrent evaluation cleanup', () => {
+  const { observeState } = require('./rtl-eval-state.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-eval-concurrent-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'existing'), 'before');
+    const changes = observeState(dir, ['existing','added']);
+    const writer = spawnSync(process.execPath, ['-e',
+      "const fs=require('node:fs'); fs.writeFileSync('existing','updated'); fs.writeFileSync('added','new');"],
+    { cwd:dir, windowsHide:true });
+    const observed = changes();
+    const pass = writer.status === 0 && observed.length === 2 &&
+      observed[0].before !== observed[0].after && observed[1].before === null &&
+      fs.readFileSync(path.join(dir,'existing'),'utf8') === 'updated' &&
+      fs.readFileSync(path.join(dir,'added'),'utf8') === 'new';
+    return { pass, detail:'an external write and new file both retain their actual bytes' };
+  } finally {
+    fs.rmSync(dir, { recursive:true, force:true });
+  }
 });
 
 define('RTLManagedTaskEval', 'rtl-managed-task-eval.cjs dry-run passes managed E2E checks', () => {

@@ -17,6 +17,10 @@ const { stripVTControlCharacters } = require('node:util');
 const PASS_MARKERS = [
   /^[ \t]*[ℹ#] pass [1-9]\d*[ \t]*\r?$/m,
   /\bRESULT:\s*PASS\b/i,
+  // Native scoreboards print a result identifier, optionally followed by key=value counters.
+  /^[ \t]*(?:[A-Z][A-Z0-9]*_)+PASS(?:[ \t]+[A-Za-z_]\w*=[^\s]+)*[ \t]*\r?$/m,
+  /\b(?:SMOKE_OK|ALL_OK|all_ok)\s*[=:]\s*(?:True|true|1)\b/,
+  /\bany_fail=0\b/,
   /\b(?:ALL\s+)?(?:TESTS?|CHECKS?)\s+PASSED\b/i,
   /\bPASSED\b/,
   /\bPASS\b/,
@@ -47,6 +51,8 @@ function withoutTestTitles(text) {
 function failureMarker(text) {
   const output = stripVTControlCharacters(String(text || ''));
   if (/\bRESULT:\s*FAIL\b/i.test(output)) return 'RESULT: FAIL in output';
+  if (/^[ \t]*(?:[A-Z][A-Z0-9]*_)+FAIL(?:[ \t]|\r?$)/m.test(output)) return 'native scoreboard failure in output';
+  if (/\bany_fail=[1-9]\d*\b/.test(output) || /\b(?:SMOKE_OK|ALL_OK|all_ok)\s*[=:]\s*(?:False|false|0)\b/.test(output)) return 'failure marker in output';
   if (/^[ \t]*not ok(?:[ \t]|\r?$)/m.test(output)) return 'not ok in test output';
   if (/^[ \t]*(?:[ℹ#] fail [1-9]\d*[ \t]*\r?$|✖[ \t])/m.test(output)) return 'failed test in reporter output';
   const combined = withoutTestTitles(output);

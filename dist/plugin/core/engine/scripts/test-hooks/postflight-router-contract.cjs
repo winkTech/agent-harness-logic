@@ -594,7 +594,10 @@ async function main() {
   process.stdout.write('POSTFLIGHT_ROUTER_RESULT: PASS\n');
 }
 
+// Exercise the empty-ledger hot path independently of the developer's pending edits.
+const gateFixture = fs.mkdtempSync(path.join(os.tmpdir(), 'postflight-gate-'));
+process.env.HARNESS_VERIFY_GATE_STATE_FILE = path.join(gateFixture, 'verify-gate.json');
 main().catch((error) => {
   process.stderr.write(`${error.stack || error.message}\n`);
   process.exitCode = 1;
-});
+}).finally(() => fs.rmSync(gateFixture, { recursive: true, force: true }));

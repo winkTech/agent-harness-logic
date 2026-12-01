@@ -141,18 +141,23 @@ function projectRoot(p) {
 function findTbForModule(fp) {
   // 从文件路径推断模块名和对应的 TB 路径
   const normalized = fp.replace(/\\/g, '/');
+  const dir = path.dirname(fp);
+  const base = path.basename(fp).replace(/\.(sv|v)$/i, '');
+  const genericDirs = new Set(['rtl', 'hdl', '00_hdl', 'src', 'timing', 'common', 'core']);
 
-  // engineering-assets CBB 包布局: <asset>/rtl/<file>.sv 的 TB 在 <asset>/tb/ 或同级
-  {
-    const dir = path.dirname(fp);
-    const base = path.basename(fp).replace(/\.(sv|v)$/i, '');
-    for (const c of [
-      path.join(dir, `tb_${base}.sv`), path.join(dir, `${base}_tb.sv`),
-      path.join(dir, '..', 'tb', `tb_${base}.sv`), path.join(dir, '..', 'tb', `${base}_tb.sv`),
-    ]) { if (fs.existsSync(c)) return c; }
+  // 1. 同级及相邻 tb/ / sim/ 布局（含 <pkg>/rtl/timing/<file>.sv → <pkg>/sim/tb_<file>.sv）
+  const relCandidates = [
+    path.join(dir, `tb_${base}.sv`), path.join(dir, `${base}_tb.sv`),
+    path.join(dir, '..', 'tb', `tb_${base}.sv`), path.join(dir, '..', 'tb', `${base}_tb.sv`),
+    path.join(dir, '..', 'sim', `tb_${base}.sv`), path.join(dir, '..', 'sim', `${base}_tb.sv`),
+    path.join(dir, '..', '..', 'tb', `tb_${base}.sv`), path.join(dir, '..', '..', 'tb', `${base}_tb.sv`),
+    path.join(dir, '..', '..', 'sim', `tb_${base}.sv`), path.join(dir, '..', '..', 'sim', `${base}_tb.sv`),
+  ];
+  for (const c of relCandidates) {
+    if (fs.existsSync(c)) return c;
   }
 
-  // 匹配 src 目录中的模块路径: .../01_src/00_hdl/<module>/<file>.sv
+  // 2. 标准工程目录: .../01_src/00_hdl/<module>/<file>.sv
   const srcMatch = normalized.match(/(?:^|\/)(?:01_src\/00_hdl|src\/hdl|rtl)\/([^/]+)\/([^/]+)\.(sv|v)$/i);
   if (!srcMatch) return null;
 
@@ -160,7 +165,6 @@ function findTbForModule(fp) {
   const fileName = srcMatch[2];  // 文件名(不含扩展名)
   const ext = srcMatch[3];       // sv 或 v
 
-  // 可能的 TB 路径模式
   const projRoot = projectRoot(fp);
   if (!projRoot) return null;
 
@@ -172,6 +176,14 @@ function findTbForModule(fp) {
     path.join(projRoot, 'sim', moduleDir, `tb_${fileName}.sv`),
     path.join(projRoot, 'testbench', moduleDir, `tb_${fileName}.sv`),
   ];
+  // 若位于具名子模块目录（如 01_src/00_hdl/channel_equalizer/ceq_zf.sv），允许子系统级 tb_<moduleDir>.sv 覆盖
+  if (!genericDirs.has(moduleDir.toLowerCase())) {
+    candidates.push(
+      path.join(projRoot, '02_sim', moduleDir, `tb_${moduleDir}.sv`),
+      path.join(projRoot, '02_sim', moduleDir, `${moduleDir}_tb.sv`),
+      path.join(projRoot, 'sim', moduleDir, `tb_${moduleDir}.sv`),
+    );
+  }
 
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -180,15 +192,9 @@ function findTbForModule(fp) {
 }
 
 function isNewModuleFile(fp) {
-  // 判断是否为新模块文件（目录中没有其他 .sv/.v 文件）
-  const dir = path.dirname(fp);
-  try {
-    const existing = fs.readdirSync(dir).filter(f => /\.(sv|v)$/i.test(f));
-    // 如果目录中只有当前文件（或没有文件），并且没有 TB，视为新模块
-    const currentFile = path.basename(fp);
-    const others = existing.filter(f => f !== currentFile);
-    return others.length === 0;
-  } catch { return true; }
+  // 仅在新建磁盘上尚不存在的 RTL 模块文件时强制 Testbench-First；
+  // 不再因同目录已有其他 .sv 文件而静默豁免后续新建模块。
+  return !fs.existsSync(fp);
 }
 
 // 端口命名判据 —— 依据 docs/rules/01-hdl.md §命名规范:

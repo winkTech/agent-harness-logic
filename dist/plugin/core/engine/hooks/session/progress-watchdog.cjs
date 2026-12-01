@@ -192,7 +192,7 @@ function shouldTrackProgress(payload, opts = {}) {
   if (eventName(payload) === 'PostToolUseFailure' || opts.event?.status === 'failed' || classification.kind === 'no_progress') {
     return { tracked: true, reason: 'repair_loop' };
   }
-  if (Number(existing?.noProgressTurns || 0) > 0) {
+  if (Number(existing?.noProgressTurns || 0) > 0 || Number(existing?.fpgaPhysicalFailures || 0) > 0) {
     return { tracked: true, reason: 'repair_loop' };
   }
   if (payloadDeclaresLongTask(payload)) return { tracked: true, reason: 'long_task' };
@@ -251,6 +251,10 @@ function resultFromPayload(payload) {
 // 两者都没有 → 记 activity (结论不明, 既不奖励也不扣修复预算)。
 const OUTPUT_PASS_MARKERS = [
   /\bRESULT:\s*PASS\b/i,
+  /^[ \t]*(?:[A-Z][A-Z0-9]*_)+PASS(?:[ \t]+[A-Za-z_]\w*=[^\s]+)*[ \t]*\r?$/m,
+  /\b(?:SMOKE_OK|ALL_OK|all_ok)\s*[=:]\s*(?:True|true|1)\b/,
+  /\bany_fail=0\b/,
+  /"timing_met"\s*:\s*true\b/,
   /\b(?:ALL\s+)?(?:TESTS?|CHECKS?)\s+PASSED\b/i,
   /\bPASS(?:ED)?\b/,
   /\b\d+\s+passed\b/i,
@@ -262,6 +266,9 @@ const OUTPUT_FAIL_MARKERS = [
   /\bFATAL\b/i,
   /\[FAIL\]/i,
   /\bRESULT:\s*FAIL\b/i,
+  /\bany_fail=[1-9]\d*\b/,
+  /"timing_met"\s*:\s*false\b/,
+  /\b(?:SMOKE_OK|ALL_OK|all_ok)\s*[=:]\s*(?:False|false|0)\b/,
   /\bFAIL\b(?!\w)/,
   /\b[1-9]\d*\s+(?:failed|failures|errors|mismatches)\b/i,
   /\bASSERTION\s+FAILED\b/i,
@@ -300,7 +307,8 @@ function classifyEvent(payload, event) {
     if (READ_ONLY_COMMAND.test(command)) {
       return { kind: 'activity', evidence: `read-only shell exploration: ${command.slice(0, 160)}` };
     }
-    if (VERIFICATION_COMMAND.test(command) || (FPGA_VERIFICATION_COMMAND && FPGA_VERIFICATION_COMMAND.test(command))) {
+    const isFpgaPhysical = Boolean(FPGA_VERIFICATION_COMMAND && FPGA_VERIFICATION_COMMAND.test(command));
+    if (VERIFICATION_COMMAND.test(command) || isFpgaPhysical) {
       if (hookEvent === 'PostToolUse' || hookEvent === 'PostToolUseFailure' || (event && event.eventType === 'tool.post')) {
         const result = resultFromPayload(payload);
         const outcome = verificationOutcome(hookEvent, result, event);
@@ -315,6 +323,7 @@ function classifyEvent(payload, event) {
           evidence: `verification outcome ${status} (${outcome.why}): command=${command.slice(0, 160)}`,
           verification: {
             status,
+            domain: isFpgaPhysical ? 'fpga_physical' : 'general',
             exitCode: result.exitCode,
             command: command.slice(0, 240),
             outputHash: sha1(`${result.stdout}\n${result.stderr}\n${result.error}`),
@@ -625,14 +634,21 @@ function updateProgressUnlocked(payload, opts = {}) {
     verification: classification.verification || null,
   };
 
-  if (classification.verification) session.lastVerification = classification.verification;
+  if (classification.verification) {
+    session.lastVerification = classification.verification;
+    if (classification.verification.domain === 'fpga_physical') {
+      session.fpgaPhysicalFailures = classification.kind === 'no_progress'
+        ? (session.fpgaPhysicalFailures || 0) + 1
+        : 0;
+    }
+  }
 
   if (classification.kind === 'progress') {
     session.noProgressTurns = 0;
     session.lastProgressAt = now;
     session.archivedAt = null;
     delete session.archiveFile;
-    if (session.trackingScope?.kind === 'repair_loop') {
+    if (session.trackingScope?.kind === 'repair_loop' && !(session.fpgaPhysicalFailures > 0)) {
       session.trackingScope.completedAt = now;
       session.trackingScope.expiresAt = now;
     }
@@ -647,6 +663,9 @@ function updateProgressUnlocked(payload, opts = {}) {
     && classification.kind === 'no_progress'
     && session.noProgressTurns >= maxNoProgressTurns;
   const idleExceeded = maxIdleMs > 0 && session.lastProgressAt && idleMs >= maxIdleMs && classification.kind === 'no_progress';
+  const fpgaStreakWarning = classification.verification?.domain === 'fpga_physical'
+    && classification.kind === 'no_progress'
+    && (session.fpgaPhysicalFailures || 0) >= 3;
   let archive = null;
   let status = classification.kind;
   if (turnExceeded || idleExceeded) {
@@ -665,6 +684,9 @@ function updateProgressUnlocked(payload, opts = {}) {
     } else {
       status = 'warning';
     }
+  } else if (fpgaStreakWarning) {
+    status = 'warning';
+    session.lastWarning = `fpga_timing_non_convergence_streak(${session.fpgaPhysicalFailures})`;
   }
 
   writeWatchdogState(stateFile, state, maxSessions);
