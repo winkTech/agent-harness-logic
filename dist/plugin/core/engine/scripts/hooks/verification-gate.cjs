@@ -94,8 +94,7 @@ function ledgerFile() {
 const TEST_PATTERNS = [
   // Python 测试
   /^pytest\b/,
-  /^python\s+-m\s+pytest\b/,
-  /^python\s+-m\s+unittest\b/,
+  /^python3?\s+(?:-B\s+)?-m\s+(?:pytest|unittest)\b/,
   // HDL 仿真 — 运行仿真 = 功能验证
   /^vsim\b/,
   /^xsim\b/,
@@ -111,9 +110,9 @@ const TEST_PATTERNS = [
   // 跑 golden 复算属功能验证 (与 vsim 同级), 不是语法检查。
   /^matlab\s+(?:-batch|-r)\b/,
   /^octave(?:-cli)?\b/,
-  // 项目约定的模块校验脚本 02_sim/<mod>/check_<mod>.py
+  // 项目约定的模块校验与仿真运行器脚本 (check_<mod>.py / run_xsim.py / run_vsim.py / run_sim.py)
   // (命名约定见 core/engine/scripts/lib/project-directory-contract.cjs)
-  /^(?:uv\s+run\s+)?python3?\s+["']?(?:[^\s"']*[\/\\])?check_[A-Za-z0-9_]+\.py\b/,
+  /^(?:uv\s+run\s+)?python3?\s+(?:-B\s+)?["']?(?:[^\s"']*[\/\\])?(?:check_[A-Za-z0-9_]+|run_(?:xsim|vsim|sim))\.py["']?(?=\s|$)/,
   /^make\s+(regress|sim|test|check|run)\b/,
   // Node/JS 测试
   /^npm\s+test\b/,
@@ -159,8 +158,9 @@ const LINT_PATTERNS = [
   /^go\s+vet\b/,
   // Rust
   /^cargo\s+check\b/,
-  // HDL — vlog 单独调用是语法检查，不算功能验证
+  // HDL — vlog 单独调用与 Vivado OOC 综合包装器属编译/综合检查，放行但不替代功能仿真
   /^vlog\b/,
+  /^(?:&\s*)?["']?(?:\.[\/\\]|[^\s;|&"']*[\/\\])?(?:native-vivado|run-[A-Za-z0-9_-]*(?:ooc|vivado))\.ps1["']?(?=\s|$)/i,
   // Node 脚本检查
   /^node\s+--check\b/,
   /** 项目自定义语法检查 — 编辑此数组添加 */
@@ -205,6 +205,11 @@ const SAFE_PATTERNS = [
   // 反过来逼人 --reset, 等于又把门禁废掉。刻意不含 Remove-Item / Set-Content /
   // Out-File / New-Item 一类写操作, 它们仍应受门禁管辖。
   /^Get-(?:ChildItem|Content|Command|Item|ItemProperty|Location|Date|Process|Member|Help|History|Unique)\b/i,
+  /^Get-FileHash\s+(?:-LiteralPath\s+|-Path\s+)?(?:'[^'\r\n]+'|"[^$\x60"\r\n]+"|[\w.\\/:~_-]+)(?:\s+-Algorithm\s+(?:SHA(?:1|256|384|512)|MD5))?\s*$/i,
+  // Log monitors read a timestamp from a literal file and limit the displayed rows.
+  /^\(Get-Item\s+(?:-(?:LiteralPath|Path)\s+)?(?:'[^'\r\n]+'|"[^$\x60"\r\n]+"|[\w.\\/:~_-]+)\)\.LastWriteTime(?:Utc)?(?:\.ToString\('[a-z0-9:. /_-]{1,48}'\))?$/i,
+  /^Select\s+-(?:First|Last)\s+\d+$/i,
+  /^Get-PSDrive\s+(?:-Name\s+)?(?:[a-z]|'[a-z]'|"[a-z]")$/i,
   /^(?:Select|Where|ForEach|Measure|Sort|Group|Compare)-Object\b/i,
   /^Select-String\b/i,
   /^Format-(?:Table|List|Wide)\b/i,
@@ -220,6 +225,7 @@ const SAFE_PATTERNS = [
   /^\$[A-Za-z_]\w*\s*=/,
   /^if\s*\(/i,
   /^foreach\s*\(/i,
+  /^exit(?:\s+\d+)?$/i,
   /^\}/,
   /^\{/,
   // 无害的文件/目录操作 — 建仿真产物目录、拷贝激励向量等，与"是否验证过"无关
@@ -857,6 +863,19 @@ function isRescue(cmd) {
   return commandSegments(cmd).some((seg) => RESCUE_PATTERN.test(seg));
 }
 
+const PY_MUTATION_RE = /(?:\b(?:open|fopen|write_text|write_bytes|mkdir|makedirs|unlink|remove|rmdir|rmtree|rename|replace|move|copy|copy2|copyfile|copytree|touch|Popen|run|call|check_call|check_output|system)\s*\(|\b(?:shutil|tempfile)\b)/;
+
+function isReadOnlyPythonInspection(cmd) {
+  let rest = String(cmd || '').trim();
+  const cdPrefix = /^(?:cd|chdir|set-location|sl)\s+(?:(?:\/d|-literalpath|-path)\s+)?(?:"[^"]+"|'[^']+'|[^\s;&|]+)[ \t]*(?:&&|;|\r?\n)\s*/i;
+  while (cdPrefix.test(rest)) rest = rest.replace(cdPrefix, '');
+  const hereString = /^@(['"])\r?\n([\s\S]*?)\r?\n\1@\s*\|\s*python3?(?:\.exe)?\s+-\s*$/i.exec(rest);
+  if (hereString) return !PY_MUTATION_RE.test(hereString[2]);
+  const dashC = /^python3?(?:\.exe)?\s+-c\s+(?:"([\s\S]*)"|'([\s\S]*)')\s*$/i.exec(rest);
+  if (dashC) return !PY_MUTATION_RE.test(dashC[1] ?? dashC[2] ?? '');
+  return false;
+}
+
 function allow(diagnostics = [], extra = {}) {
   return { source: 'verification-gate', decision: 'allow', diagnostics, ...extra };
 }
@@ -965,7 +984,7 @@ function evaluate(payload, _runtime = {}) {
         '[VerificationGate] LINT PASSED - functional verification is still required.',
       ], { pending, reason: 'lint-only' });
     }
-    if (matchesAll(command, SAFE_PATTERNS)) return allow([], { pending, reason: 'safe-command' });
+    if (matchesAll(command, SAFE_PATTERNS) || isReadOnlyPythonInspection(command)) return allow([], { pending, reason: 'safe-command' });
 
     return block([
       '[VerificationGate] command blocked: functional verification is still pending.',

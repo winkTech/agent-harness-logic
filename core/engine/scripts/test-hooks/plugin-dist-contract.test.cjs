@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -12,6 +12,131 @@ const ASSEMBLER = path.join(ROOT, 'core/engine/scripts/sync-plugin-dist.cjs');
 const VALIDATOR = path.join(ROOT, 'core/engine/scripts/bench-d2-plugin-validate.cjs');
 const CLAUDE = '.claude-plugin/marketplace.json';
 const GROK = '.grok-plugin/marketplace.json';
+
+test('bundle promotion retries a busy Windows reader and rolls both distributions back together', t => {
+  const { publishBundles } = require('../sync-plugin-dist.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bundle-promote-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const busy = () => Object.assign(new Error('sharing violation'), { code: 'EPERM' });
+  function bundles(run) {
+    return ['plugin', 'antigravity-plugin'].map(name => {
+      const target = path.join(root, run, name);
+      const staged = path.join(root, run, 'work', name);
+      for (const [dir, content] of [[target, 'old'], [staged, 'new']]) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'version'), content);
+      }
+      return { target, staged, backup: staged + '.previous' };
+    });
+  }
+  const read = dir => fs.readFileSync(path.join(dir, 'version'), 'utf8');
+  const transient = bundles('transient');
+  let attempts = 0;
+  publishBundles(transient, { windows: true, wait: () => {}, rename(from, to) {
+    if (from === transient[0].target && ++attempts <= 2) throw busy();
+    fs.renameSync(from, to);
+  } });
+  assert.equal(attempts, 3);
+  assert.deepEqual(transient.map(entry => read(entry.target)), ['new', 'new']);
+
+  for (const recoveryBlocked of [false, true]) {
+    const entries = bundles(recoveryBlocked ? 'backup-retained' : 'rollback');
+    let blocked = 0;
+    const action = () => publishBundles(entries, { windows: true, wait: () => {}, rename(from, to) {
+      if (from === entries[1].staged) { blocked++; throw busy(); }
+      if (recoveryBlocked && from === entries[0].backup) throw busy();
+      fs.renameSync(from, to);
+    } });
+    assert.throws(action, error => recoveryBlocked
+      ? error.recoveryDirectory === path.dirname(entries[0].staged) && error.message.includes(entries[0].backup)
+      : error.code === 'EPERM');
+    assert.ok(blocked > 1 && blocked < 20);
+    assert.equal(read(entries[1].target), 'old');
+    assert.equal(read(recoveryBlocked ? entries[0].backup : entries[0].target), 'old');
+  }
+});
+
+test('Windows releases a real directory handle during bundle promotion', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { publishBundles } = require('../sync-plugin-dist.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bundle-handle-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, 'plugin');
+  const staged = path.join(root, 'staged');
+  const backup = path.join(root, 'previous');
+  fs.mkdirSync(target);
+  fs.mkdirSync(staged);
+  fs.writeFileSync(path.join(staged, 'version'), 'new');
+  // The child holds its Windows current directory until the parent has observed the sharing violation.
+  const release = path.join(root, 'release');
+  const holder = spawn(process.execPath, ['-e', `process.stdout.write('ready');
+    const timer = setInterval(() => { if (require('fs').existsSync(process.argv[1])) clearInterval(timer); }, 10);
+    setTimeout(() => clearInterval(timer), 5000).unref();`, release], { cwd: target, windowsHide: true });
+  const ended = new Promise((resolve, reject) => { holder.once('exit', resolve); holder.once('error', reject); });
+  try {
+    await Promise.race([new Promise(resolve => holder.stdout.once('data', resolve)),
+      ended.then(() => { throw new Error('directory holder exited before acquiring its working directory'); })]);
+    publishBundles([{ target, staged, backup }], { rename(from, to) {
+      try { fs.renameSync(from, to); } catch (error) {
+        if (from === target && ['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) fs.writeFileSync(release, '');
+        throw error;
+      }
+    } });
+    assert.ok(fs.existsSync(release), 'Windows must reject at least one real rename');
+    assert.equal(fs.readFileSync(path.join(target, 'version'), 'utf8'), 'new');
+    assert.ok(fs.existsSync(backup));
+  } finally {
+    fs.writeFileSync(release, '');
+    await ended;
+  }
+});
+
+test('checkout file repair verifies both complete trees and restores old bytes on failure', t => {
+  const { repairBundleFiles, filesIn } = require('../sync-plugin-dist.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bundle-repair-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const mode of ['success', 'membership', 'write-denied', 'bad-readback', 'layout-change', 'rollback-denied']) {
+    const entries = ['plugin', 'antigravity-plugin'].map(name => {
+      const target = path.join(root, mode, name), staged = path.join(root, mode, 'work', name);
+      for (const [dir, value] of [[target, 'old'], [staged, 'new']]) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'same'), 'unchanged');
+        fs.writeFileSync(path.join(dir, 'value'), value);
+      }
+      if (mode === 'membership') {
+        fs.writeFileSync(path.join(target, 'retired'), 'old file');
+        fs.writeFileSync(path.join(staged, 'introduced'), 'new file');
+      }
+      return { target, staged, backup: staged + '.previous', files: filesIn(staged) };
+    });
+    if (mode === 'layout-change') {
+      const incompatible = path.join(entries[1].target, 'same');
+      fs.unlinkSync(incompatible);
+      fs.mkdirSync(incompatible);
+    }
+    let calls = 0;
+    const repair = () => repairBundleFiles(entries, (from, to) => {
+      calls++;
+      if (['write-denied', 'rollback-denied'].includes(mode) && calls === 2) throw new Error('denied forward');
+      if (mode === 'rollback-denied' && calls === 3) throw new Error('denied recovery');
+      fs.renameSync(from, to);
+      if (mode === 'bad-readback' && calls === 2) fs.writeFileSync(to, 'damaged');
+    });
+    if (['success', 'membership'].includes(mode)) repair();
+    else assert.throws(repair, mode === 'layout-change' ? /layout/ : mode === 'bad-readback' ? /readback/
+      : mode === 'rollback-denied' ? /rollback incomplete/ : /denied forward/);
+    if (mode === 'layout-change') assert.equal(calls, 0);
+    for (const [index, entry] of entries.entries()) {
+      const previous = mode === 'rollback-denied' && index === 0 ? entry.backup : entry.target;
+      assert.equal(fs.readFileSync(path.join(previous, 'value'), 'utf8'), ['success', 'membership'].includes(mode) ? 'new' : 'old');
+      if (mode === 'membership') {
+        assert.equal(fs.readFileSync(path.join(previous, 'introduced'), 'utf8'), 'new file');
+        assert.equal(fs.existsSync(path.join(previous, 'retired')), false);
+      }
+    }
+  }
+});
 
 test('Windows refresh preserves other versions and restores the old package on a failed install', t => {
   const { reinstallVersion } = require('../../../../hosts/codex/connect.cjs');
@@ -108,7 +233,7 @@ function git(root, args, options = {}) {
 
 test('lifecycle commands speak the hook protocol and inspect the project selected by the host', (t) => {
   const root = fixture(t);
-  const cwd = path.join(root, 'sample project');
+  const cwd = path.join(root, 'sample#project workspace');
   fs.mkdirSync(cwd);
   const invoke = (script, args = [], options = {}) => node(root, [path.join(root, 'core/engine', script), ...args], {
     input: JSON.stringify({ cwd }), ...options,
@@ -121,13 +246,15 @@ test('lifecycle commands speak the hook protocol and inspect the project selecte
   const ctx = JSON.parse(resume()).hookSpecificOutput;
   assert.equal(ctx.hookEventName, 'SessionStart');
   assert.match(ctx.additionalContext, /audit-marker/);
-  fs.writeFileSync(path.join(root, 'state/var/active-task.yaml'), 'project_root: ' + cwd + '\n');
+  fs.writeFileSync(path.join(root, 'state/var/active-task.yaml'), 'project_root: ' + cwd + ' # active workspace\n');
   fs.writeFileSync(path.join(root, 'state/var/index/runtime-state.json'), JSON.stringify({
     sessionId: 'previous', currentMode: 'handoff-marker', lastActivityAt: new Date().toISOString(),
   }));
   const handoff = JSON.parse(success(invoke('scripts/state-resume.cjs', ['--session-start'], { cwd }))).hookSpecificOutput;
   assert.equal(handoff.hookEventName, 'SessionStart');
   assert.match(handoff.additionalContext, /handoff-marker/);
+  fs.writeFileSync(path.join(root, 'state/var/active-task.yaml'), 'project_root: ' + JSON.stringify(cwd) + ' # quoted path\n');
+  assert.match(success(invoke('scripts/state-resume.cjs', ['--session-start'], { cwd })), /handoff-marker/);
   assert.equal(success(invoke('scripts/pre-compact.cjs', ['--quiet'])), '');
   assert.ok(fs.existsSync(path.join(root, 'state/var/index/compaction-log.txt')) ||
     fs.readdirSync(path.join(root, 'state'), { recursive: true }).some(p => path.basename(p) === 'compaction-log.txt'));

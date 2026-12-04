@@ -220,3 +220,7 @@ var_build/
 # **入库跟踪**（§3.5：git 跟踪 + --check 防漂移）——全新 clone 即有宿主指令注入；
 # 由 sync-skills.cjs 从 hosts/claude-code/ 模板渲染重建，漂移即 --check exit 1。
 dist/
+# The marketplace installs the tracked dist/plugin tree, including new runtime files.
+!/dist/
+/dist/*
+!/dist/plugin/

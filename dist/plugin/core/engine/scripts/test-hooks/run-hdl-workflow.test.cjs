@@ -124,6 +124,12 @@ test('a real local verification exits zero without its artifact and blocks befor
     tools:[{executable:process.execPath,versionArgs:['--version'],expectedVersion:process.version}]};
   const result = await runHdlWorkflow({...f, profiles:{golden:profile}, args:{goldenBaseline:{entry:'golden.m',cases:['check']}}});
   assert.equal(result.status, 'failed');
+  const attempt = JSON.parse(fs.readFileSync(result.attemptPath,'utf8'));
+  assert.equal(attempt.status,'failed');
+  assert.equal(attempt.releaseEligible,false);
+  assert.equal(attempt.eventPath,result.eventPath);
+  assert.match(attempt.workflowSha256,/^[a-f0-9]{64}$/);
+  assert.ok(attempt.evidence.some(row => row.ok === false && row.jobId));
   assert.equal(fs.readFileSync(path.join(f.projectRoot,'called'),'utf8'), 'once');
   assert.equal(result.modelResponses, 0);
   assert.equal(result.agentDispatches, 0);

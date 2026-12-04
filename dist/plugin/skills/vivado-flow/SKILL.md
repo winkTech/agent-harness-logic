@@ -1,12 +1,12 @@
 ---
 name: vivado-flow
 description: Vivado 非工程模式全流程驱动 — 一条命令跑 RTL DRC → 综合 → 优化 → 布局 → 布线 → 比特流，逐阶段存 DCP 可断点续跑，产出 flow_summary.json 结构化证据（WNS/WHS/资源/方法学/CDC/功耗）。用于跑综合实现、拿时序资源数据、做 CBB 的 out-of-context 评估、以及"设计能不能收敛"这类必须有报告支撑的判定。只写 RTL 不跑工具时用 hdl-coding。
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Vivado Flow — 非工程模式全流程驱动
 
-**脚本**: `skills/vivado-flow/scripts/vivado_flow.tcl`（642 行，Vivado 2023.1 实测通过）
+**脚本**: `skills/vivado-flow/scripts/vivado_flow.tcl`
 
 ## 为什么用它
 
@@ -63,6 +63,13 @@ vivado -mode batch -nojournal -nolog \
 
 输出根目录默认 `04_prj`，下分 `rpt/` `dcp/` `bit/`。
 
+综合迭代可使用 `-from synth -to synth -synth-reports quick`。Vivado 写完
+`dcp/post_synth.dcp` 和全设计时序报告后，即可读取 `rpt/synth_timing.json`。
+其中 `synth_design_completed` 表示网表和检查点已生成，`timing_met` 表示综合估算是否满足报告中的时序约束。
+该文件包含 WNS、WHS、setup/hold 失败端点数和最差路径。时序未知时 `timing_met` 为 `null`。
+快速模式保留利用率、DRC、方法学和 CDC 报告，省去 QoR suggestions 等可选诊断。负时序或未知时序返回失败。
+默认 `full` 同样提前写出时序结果，并按原门禁生成全套报告。最终实现时序以布线报告为准。
+
 > `rtlcheck` 建立的是 elaborate 后的设计，与综合不共存。同时要 rtlcheck 和 synth 时脚本
 > 会自动分两趟跑，不需要手工拆命令。
 
@@ -90,11 +97,39 @@ vivado -mode batch -nojournal -nolog \
 |:-----|:-----|
 | `-mode ooc` | out-of-context，单模块/CBB 独立评估，不需要完整顶层 |
 | `-filelist <f>` | `.f` 清单（支持嵌套），给了就不扫 `-src` |
+| `-xdc-file <f>` | 按顺序追加一个约束文件，可重复 |
+| `-bus-skew-contract <json>` | 对已声明总线偏斜指标的设计，在布线后核对各约束的实际端点、偏斜和裕量。配置文件键为 `bus_skew_contract` |
 | `-define K=V` / `-incdir <dir>` / `-generic K=V` | 宏 / include 路径 / 顶层参数覆盖，可重复 |
 | `-directive` / `-impl-directive` | 综合、布局布线策略 |
 | `-jobs N` | 并行线程 |
+| `-synth-reports full\|quick` | 以 synth 结束时可选快速综合报告。Node 启动器使用 `--synth-reports quick` |
 | `-no-phys-opt` | 跳过 `phys_opt_design` |
+| `-post-route-phys-opt` | 显式追加布线后优化。默认保留布局后的物理优化，避免每次布线自动重复昂贵的优化 |
+| `-max-board-ports N` | 针对指定板级 wrapper 的已签收 I/O 位数预算，elaborate 后超出即停止；OOC 不适用 |
+| `-min-synth-wns N / -min-synth-whs N` | 进入实现时应用项目约定的综合后 slack 下限（ns） |
 | `-no-fail` | 跑完所有阶段再判定，不中途退出（想一次拿全部报告时用） |
+
+通过自动宿主指定物理边界时，使用 `hdl-host-autogen.cjs --top <模块> --scope ooc --generic P_WIDTH=170`。
+多个参数分别传入 `--generic`。工作流 JSON 可填写 `"generics": {"P_WIDTH": 170}`。
+原生摘要用 `top`、`mode` 和 `generics` 记录本次展开。省略 scope 时使用 board，省略参数时使用 RTL 默认值。
+
+### 进入实现前的检查
+
+综合后，脚本先读取层次利用率、全设计的时序表与 DRC。脚本进入实现或从 DCP 续跑时执行 `core/engine/scripts/hdl-physical-preflight.cjs`。板级检查使用输入/输出 delay 与引脚 DRC；OOC 只豁免相应的板级 I/O 约束。时序同时记录路径族、逻辑级数、纯逻辑延迟与周期。综合最差 setup 违例超过一个路径周期且纯逻辑延迟已经超过该周期时，先评估结构修改。轻微负的综合估算仍可进入实现，最终时序以同一顶层的布线、完整路由状态和实际资源为准。缺文件、错顶层和阶段不符都返回失败。预检失败会停止后续实现，包括诊断用的 `-no-fail` 调用。
+
+回放已经生成的报告，不启动 Vivado：
+
+```sh
+node core/engine/scripts/hdl-physical-preflight.cjs --reports 04_prj/rpt --stage synth --scope board --top top --limit DSP=200 --limit BRAM=100
+```
+
+带 `set_bus_skew` 的工程可将所有待签收的约束写入项目内的 JSON 数组，如 `[{"endpoint":"u_fifo/r_w_gray_r_reg","endpoints":4,"requirement_ns":3.125}]`。每个端点名称对应布线报告中唯一一组端点和参考引脚的层次名或寄存器名前缀。原生 Tcl 使用 `-bus-skew-contract`，生成 Host 和独立报告预检使用 `--bus-skew-contract`，工作流参数使用 `busSkewContract`。布线完成及从布线 DCP 续跑时均从当前设计生成 `route_bus_skew.rpt`。签收结果含每组最差裕量、清单与报告的 SHA-256，保存于 `flow_summary.json` 的 `route_preflight.metrics.busSkew`。清单中声明了约束时，空报告、端点数量不符、时限不符或负裕量均阻断该作业。
+
+资源阈值取当前项目签收值。BRAM 使用 36K 等效数（RAMB36 加一半 RAMB18）。独立预检时加 `--require-setup-inventory` 可要求负时序报告附完整归因。比较两版时加 `--previous-reports <基线目录> --retry-family "<路径族或 module:模块名>"`，保持同一顶层、器件、时序约束和阶段。两版都要有完整证据。只比较目标族的最差 slack、负 slack 总和与失败端点数。目标族至少一项改善才允许继续。原生摘要确认零违例时可认定该族已消失。
+
+工作流宿主自动在同一私有状态目录中跨 run ID 和 attempt 核对布线结果。同一工程、顶层、器件、board/OOC、RTL、XDC、工具与时钟下，第三次提交前会重读两次布线的私有报告，追踪第一版最差 setup 路径族。即使第二版的最差路径换了，也要从完整清单确认改善。无改善或缺少完整归因时会返回两个 job ID 和阻塞原因。旧报告可在对应 DCP 上重采。重复查询原 job 可直接取回结果。缺少可核实的布线或时钟报告会中断连续比较。
+
+直接调用 Tcl 时可传入 `-retry-baseline <原布线报告目录> -retry-candidate <上次尝试的布线报告目录> -retry-family "<family>"`，在打开 DCP 和执行新阶段前检查指定的路径族。
 
 ## 使用纪律
 
@@ -131,3 +166,9 @@ Vivado 2023.1.1 (win64)，Artix-7 `xc7a100tcsg324-2`，含 BRAM 推断的测试�
 |:-----|:-----|
 | `-from rtlcheck -to synth` | exit 0，`RESULT: PASS`，BRAM 推断成功（`bram=1`），WNS 2.890ns |
 | `-from opt -to route`（读 `post_synth.dcp` 续跑） | exit 0，三阶段全跑，route 后 WNS 2.800ns / WHS 0.081ns / 功耗 0.111W |
+综合、布局、布线和 DCP 续跑预检会在各自报告目录生成三份证据。归因范围是每个失败 setup 端点的最差路径，按路径组和终点去重。它只能定位终点所属模块，跨模块路径仍要沿起终点检查。
+
+- `<stage>_setup_endpoints.tsv` 逐项记录路径组、起终点、slack、模块和归因依据。优先用保留层级的原始模块名，真实顶层输出端口由端口对象确认。层级丢失或直接位于顶层时，用原语的源码文件和行号唯一匹配 Verilog/SystemVerilog 模块。缺少来源、同一行跨模块或源码含条件编译、宏展开、包含文件等无法直接判定的情况，源码回退标为 `unresolved`。可保留层级后重新生成证据。
+- 封存和读取时均复核 `source` 行号是否唯一落在声明的模块内。该检查依赖 Vivado 提供原语位置，无法从表中还原综合时的宏配置或源码版本。请保留生成网表时的源文件及路径。
+- `<stage>_setup_families.tsv` 按模块列出端点数、最差 slack、对应起终点及逻辑与布线延迟占比。分量和与总延迟相差不超过 1 ps 时，按分量和计算占比。两项均须在 0 到 100 之间，合计与 100 的偏差最多为 0.001 个百分点。缺失或不一致的分解记为 `partial`。无违例时两表只有表头。
+- `<stage>_setup_coverage.json` 绑定原生时序报告、两张表和用于归因的源文件哈希。`flow_summary.json` 中 `setup_expected`、`setup_enumerated`、`setup_attributed` 分别是原生失败数、枚举数与成功归因数。漏采、未识别或缺失延迟分解记为 `partial` 并阻断完整签收。重复、损坏或过期证据也拒绝。无可解析时序的资源综合标为 `unverified`。归因 `complete` 本身不代表时序通过。

@@ -10,7 +10,7 @@
         "source": "git-subdir",
         "url": "https://github.com/winkTech/agent-harness-logic.git",
         "path": "dist/plugin",
-        "sha": "4bf07c0862d6499671cee7284a807cdf2edf3413"
+        "sha": "fe8bc8fd165562d2ca76cdffcd694ece13c0f4b5"
       },
       "description": "Runtime-neutral agent harness with safety gates, verification loop, memory and session handoff."
     }

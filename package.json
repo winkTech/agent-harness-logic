@@ -18,6 +18,7 @@
     "antigravity:test": "node hosts/antigravity/regression-check.cjs",
     "harness:unlock": "node scripts/harness-unlock.cjs",
     "release:pin": "node scripts/release-pin.cjs",
-    "hdl:autogen": "node core/engine/scripts/hdl-host-autogen.cjs"
+    "hdl:autogen": "node core/engine/scripts/hdl-host-autogen.cjs",
+    "hdl:replay:wifi": "node core/engine/scripts/test-hooks/replay-wifi-workflow.cjs"
   }
 }

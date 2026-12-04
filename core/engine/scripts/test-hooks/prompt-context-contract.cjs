@@ -227,6 +227,18 @@ function assertStaleFailureEvidenceFailsClosed() {
     delete process.env.HARNESS_NO_DIAGNOSTIC_WRITES;
     delete require.cache[require.resolve(frustrationPath)];
     const detector = require(frustrationPath);
+    assert.equal(detector.detect('Run wrong_generation, wrong_owner and WrongGeneration tests').frustrated,false);
+    assert.equal(detector.detect('Check a wrong-generation response under backpressure').frustrated,false);
+    assert.equal(detector.detect('This result is wrong.').frustrated,true);
+    assert.equal(detector.detect('Wrong!').frustrated,true);
+    const at = new Date().toISOString();
+    const historicalKeywords = [1,2,3].map(count => ({count,at,trigger:'wrong',suggestedMode:'根因分析'}));
+    const feedbackState = {failureCount:3,failureHistory:historicalKeywords,toolCalls:[]};
+    const noFailures = {total:0,repeats:0};
+    const keywordDependencies = {persist:false,streak:noFailures,readState:() => feedbackState,emitSignal:() => {}};
+    assert.equal(detector.evaluateSignal('继续',keywordDependencies,{sessionId:'another-session'}),null);
+    const mixed = {failureCount:3,failureHistory:[{count:1,at},...historicalKeywords.slice(1)]};
+    assert.equal(detector.checkToolFailure(mixed,{streak:noFailures}),null);
     const neutralPayload = (session) => ({
       hook_event_name: 'UserPromptSubmit',
       prompt: '评价一下 harness 仓库的健壮程度。',

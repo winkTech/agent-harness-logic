@@ -10,6 +10,7 @@ function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hdl-actions-'));
   t.after(() => fs.rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}));
   const projectRoot = fs.mkdirSync(path.join(dir,'project'),{recursive:true});
+  require('./fixtures/hdl-p3-contract.cjs').prepareModule(projectRoot,'fixture');
   const stateDir = path.join(dir,'state');
   const file = (name,value) => fs.writeFileSync(path.join(projectRoot,name),value);
   file('approved.cjs',[
@@ -152,8 +153,32 @@ test('synthesis evidence requires both timing checks and the requested verificat
   assert.equal((await check(report)).ok,true);
   assert.equal((await check({...report,synth:{...report.synth,whs:null}})).ok,false);
   assert.equal((await check({...report,constrained:false})).ok,false);
+  f.config.profiles.vivado.generics=['P_WIDTH=170'];
+  assert.match((await check(report)).reason,/generics/);
+  assert.match((await check({...report,generics:['P_WIDTH=32']})).reason,/generics/);
+  assert.equal((await check({...report,generics:['P_WIDTH=170']})).ok,true);
+  delete f.config.profiles.vivado.generics;
   f.config.profiles.vivado.stage='route';
   assert.equal((await check(report)).ok,false);
+});
+
+test('requested board release refuses a mismatched physical job before submit',async t => {
+  const f = fixture(t);
+  const target = {scope:'board',top:'fixture',part:'test-part',strictReceipt:'strict.json'};
+  const profile = {...f.config.profiles.simulate.fixture,stage:'route',part:target.part,constraints:['clocks.xdc']};
+  const req = {kind:'vivado',system:true,releaseTarget:target};
+  f.file('clocks.xdc','test fixture'); f.file('case.json','{}');
+  for (const invalid of [{scope:'ooc'},{stage:'synth'},{top:'wrong'},{part:'wrong'},{constraints:[]}]) {
+    f.config.profiles.vivado = {...profile,...invalid};
+    await assert.rejects(()=>f.action(req),/approved Vivado route profile/);
+  }
+  f.config.profiles.vivado = profile;
+  await assert.rejects(()=>f.action({...req,releaseTarget:{...target,scope:'ooc'}}),/approved Vivado route profile/);
+  await assert.rejects(()=>f.action({...req,system:false}),/full system verification/);
+  assert.equal(fs.existsSync(path.join(f.root,'calls')),false);
+  const receipt = await f.action(req);
+  assert.equal(fs.readFileSync(path.join(f.root,'calls'),'utf8'),'1');
+  assert.equal(receipt.ok,false);
 });
 
 test('full regression checks each mandatory case and a separate signoff never reuses old acceptance',async t => {

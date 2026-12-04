@@ -27,6 +27,18 @@ const RENDERER = path.join(ROOT, 'core', 'engine', 'scripts', 'render-grok-hooks
 const SMOKE = path.join(ROOT, 'hosts', 'grok', 'smoke.cjs');
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(ROOT, 'core', 'engine', 'hooks', 'manifest.json'), 'utf8'));
 const PRESET = MANIFEST.hostPresets.grok;
+let fixtureHome, fixtureOptions;
+test.before(() => {
+  fixtureHome = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-grok-render-'));
+  fixtureOptions = {cwd:ROOT, encoding:'utf8', timeout:60000,
+    env:{...process.env,HARNESS_ROOT:ROOT,HOME:fixtureHome,USERPROFILE:fixtureHome}};
+  const skills = path.join(fixtureHome,'.agents','skills','workflows');
+  fs.mkdirSync(skills,{recursive:true});
+  fs.copyFileSync(path.join(ROOT,'core','skills','workflows','SKILL.md'),path.join(skills,'SKILL.md'));
+  const setup = spawnSync(process.execPath,[RENDERER],fixtureOptions);
+  assert.equal(setup.status,0,setup.stderr);
+});
+test.after(() => { if (fixtureHome) fs.rmSync(fixtureHome,{recursive:true,force:true}); });
 
 test('hostPresets.grok 声明形态', () => {
   assert.deepEqual(PRESET.eventsSubset,
@@ -50,11 +62,20 @@ test('HOST_DIALECTS.grok 方言表', () => {
 });
 
 test('--check 零漂移 + 幂等', () => {
-  const a = spawnSync(process.execPath, [RENDERER, '--check'], { encoding: 'utf8', timeout: 60000 });
-  const b = spawnSync(process.execPath, [RENDERER, '--check'], { encoding: 'utf8', timeout: 60000 });
+  const a = spawnSync(process.execPath, [RENDERER, '--check'], fixtureOptions);
+  const b = spawnSync(process.execPath, [RENDERER, '--check'], fixtureOptions);
   assert.equal(a.status, 0, a.stderr);
   assert.equal(a.status, b.status);
   assert.equal(a.stdout, b.stdout);
+  const hooksFile = path.join(fixtureHome,'.grok','hooks.json');
+  const original = fs.readFileSync(hooksFile);
+  try {
+    fs.writeFileSync(hooksFile,JSON.stringify({hooks:{}}));
+    const drifted = spawnSync(process.execPath,[RENDERER,'--check'],fixtureOptions);
+    assert.equal(drifted.status,1,drifted.stderr);
+  } finally {
+    fs.writeFileSync(hooksFile,original);
+  }
 });
 
 test('standalone Grok setup uses the selected checkout registration template on a fresh home', (t) => {
@@ -76,7 +97,7 @@ test('standalone Grok setup uses the selected checkout registration template on 
 });
 
 test('产物剖面不变量（B1 长钩子陷阱防护）', () => {
-  const product = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.grok', 'hooks.json'), 'utf8'));
+  const product = JSON.parse(fs.readFileSync(path.join(fixtureHome, '.grok', 'hooks.json'), 'utf8'));
   const families = Object.keys(product.hooks);
   assert.equal(families.length, PRESET.eventsSubset.length);
   for (const f of families) assert.ok(PRESET.eventsSubset.includes(f));
@@ -104,7 +125,7 @@ test('产物剖面不变量（B1 长钩子陷阱防护）', () => {
 });
 
 test('smoke 静态段 8/8', () => {
-  const r = spawnSync(process.execPath, [SMOKE], { encoding: 'utf8', timeout: 120000 });
+  const r = spawnSync(process.execPath, [SMOKE], fixtureOptions);
   assert.equal(r.status, 0, r.stdout);
   const passCount = (String(r.stdout).match(/✅/g) || []).length;
   assert.equal(passCount, 8, `静态检查应 8/8: ${r.stdout}`);

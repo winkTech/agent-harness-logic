@@ -698,4 +698,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { parse, NODE_KINDS };
+module.exports = { parse, NODE_KINDS, extractBalanced, splitTopLevel };

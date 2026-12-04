@@ -14,6 +14,7 @@
 #   -src <dir>         HDL 源目录（递归扫描）
 #   -filelist <f>      .f 文件清单（给了就不扫 -src）
 #   -xdc <dir|file>    约束目录或单个 .xdc
+#   -xdc-file <file>   按输入顺序追加单个 XDC（可重复）
 #   -out <dir>         输出根目录                        [默认 04_prj]
 #   -from <stage>      起始阶段                          [默认 synth]
 #   -to <stage>        结束阶段                          [默认 synth]
@@ -24,7 +25,10 @@
 #   -incdir <dir>      include 搜索路径（可重复）
 #   -generic K=V       顶层 generic/parameter 覆盖（可重复）
 #   -jobs N            并行线程数
+#   -synth-reports full|quick  quick 仅用于以综合结束的迭代
 #   -no-phys-opt       跳过 phys_opt_design
+#   -post-route-phys-opt   显式启用额外的布线后优化
+#   -max-board-ports N  已签收的板级顶层 I/O 总预算，在 elaborate 时检查
 #   -no-fail           跑完所有阶段再判定，不在中途因门禁退出
 #
 # 阶段与产物:
@@ -81,14 +85,17 @@ proc die {msg {code 2}} {
 array set CFG {
     top {} part {} src {} filelist {} xdc {} out 04_prj
     from rtlcheck to synth mode default
-    directive {} impl_directive {} jobs 0 phys_opt 1 fail_fast 1
+    directive {} impl_directive {} jobs 0 phys_opt 1 post_route_phys_opt 0 fail_fast 1 max_board_ports {}
+    min_synth_wns {} min_synth_whs {} synth_reports full bus_skew_contract {}
+    retry_baseline {} retry_candidate {} retry_family {}
 }
 set DEFINES  {}
 set INCDIRS  {}
 set GENERICS {}
+set XDC_INPUTS {}
 
 proc load_cfg {path} {
-    global CFG DEFINES INCDIRS GENERICS
+    global CFG DEFINES INCDIRS GENERICS XDC_INPUTS
     if {![file exists $path]} { die "配置文件不存在: $path" }
     set fh [open $path r]
     set txt [read $fh]
@@ -104,6 +111,7 @@ proc load_cfg {path} {
             define  { lappend DEFINES  $v }
             incdir  { lappend INCDIRS  $v }
             generic { lappend GENERICS $v }
+            xdc_file { lappend XDC_INPUTS $v }
             default {
                 if {[info exists CFG($k)]} {
                     set CFG($k) $v
@@ -134,6 +142,7 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -src             { set CFG(src)  $nxt ; incr i }
         -filelist        { set CFG(filelist) $nxt ; incr i }
         -xdc             { set CFG(xdc)  $nxt ; incr i }
+        -xdc-file        { lappend XDC_INPUTS $nxt ; incr i }
         -out             { set CFG(out)  $nxt ; incr i }
         -from            { set CFG(from) $nxt ; incr i }
         -to              { set CFG(to)   $nxt ; incr i }
@@ -141,10 +150,23 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
         -directive       { set CFG(directive) $nxt ; incr i }
         -impl-directive  { set CFG(impl_directive) $nxt ; incr i }
         -jobs            { set CFG(jobs) $nxt ; incr i }
+        -synth-reports   { set CFG(synth_reports) $nxt ; incr i }
+        -bus-skew-contract {
+            if {$nxt eq "" || [string match "-*" $nxt]} { die "-bus-skew-contract expects a JSON file" }
+            set CFG(bus_skew_contract) $nxt
+            incr i
+        }
         -define          { lappend DEFINES  $nxt ; incr i }
         -incdir          { lappend INCDIRS  $nxt ; incr i }
         -generic         { lappend GENERICS $nxt ; incr i }
         -no-phys-opt     { set CFG(phys_opt) 0 }
+        -post-route-phys-opt { set CFG(post_route_phys_opt) 1 }
+        -max-board-ports { set CFG(max_board_ports) $nxt ; incr i }
+        -min-synth-wns   { set CFG(min_synth_wns) $nxt ; incr i }
+        -min-synth-whs   { set CFG(min_synth_whs) $nxt ; incr i }
+        -retry-baseline  { set CFG(retry_baseline) $nxt ; incr i }
+        -retry-candidate { set CFG(retry_candidate) $nxt ; incr i }
+        -retry-family    { set CFG(retry_family) $nxt ; incr i }
         -no-fail         { set CFG(fail_fast) 0 }
         default          { die "未知选项: $a" }
     }
@@ -152,6 +174,13 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
 
 if {$CFG(top)  eq ""} { die "缺少 -top（或配置文件里的 top）" }
 if {$CFG(part) eq ""} { die "缺少 -part（或配置文件里的 part）" }
+if {$CFG(mode) ni {ooc default}} { die "-mode must be default or ooc" }
+if {$CFG(synth_reports) ni {full quick} || ($CFG(synth_reports) eq "quick" && $CFG(to) ne "synth")} {
+    die "-synth-reports expects full or quick; quick requires -to synth"
+}
+if {$CFG(max_board_ports) ne "" && ($CFG(mode) eq "ooc" || ![string is integer -strict $CFG(max_board_ports)] || $CFG(max_board_ports) < 0)} {
+    die "-max-board-ports requires a nonnegative board I/O budget in default mode"
+}
 if {[stage_idx $CFG(from)] < 0} { die "-from 阶段名无效: $CFG(from)（可选: $STAGES）" }
 if {[stage_idx $CFG(to)]   < 0} { die "-to 阶段名无效: $CFG(to)（可选: $STAGES）" }
 if {[stage_idx $CFG(from)] > [stage_idx $CFG(to)]} {
@@ -163,6 +192,10 @@ set RPT  $OUT/rpt
 set DCP  $OUT/dcp
 set BIT  $OUT/bit
 file mkdir $RPT $DCP
+if {[stage_idx $CFG(from)] <= [stage_idx synth] && [stage_idx $CFG(to)] >= [stage_idx synth]} {
+    # A retry that fails before synthesis must not publish the previous attempt's timing as current.
+    file delete $RPT/synth_timing.json
+}
 
 #------------------------------------------------------------------------------
 # §2 器件与版本自适应
@@ -271,6 +304,10 @@ if {$CFG(xdc) ne ""} {
         die "-xdc 路径不存在: $CFG(xdc)"
     }
 }
+foreach f $XDC_INPUTS {
+    if {![file isfile $f]} { die "XDC file missing: $f" }
+    lappend xdc_files $f
+}
 
 #------------------------------------------------------------------------------
 # §4 通用工具过程
@@ -280,12 +317,20 @@ if {$CFG(xdc) ne ""} {
 set SKIPPED_REPORTS {}
 proc safe_report {label cmd} {
     global SKIPPED_REPORTS
-    if {[catch {uplevel 1 $cmd} e]} {
+    if {[catch {
+        uplevel 1 $cmd
+        set file [lindex $cmd [expr {[lsearch -exact $cmd -file] + 1}]]
+        if {![file isfile $file] || [file size $file] == 0} { error "missing or empty report: $file" }
+    } e]} {
         puts "\[flow\] 报告 '$label' 不可用（本版本可能不支持）: $e"
         lappend SKIPPED_REPORTS $label
         return 0
     }
     return 1
+}
+
+proc required_report {label command} {
+    if {![safe_report $label $command]} { die "required native report failed: $label" 1 }
 }
 
 proc count_viols {getter waive} {
@@ -320,11 +365,6 @@ proc get_slack {type} {
     return $s
 }
 
-proc cell_count {pat} {
-    if {[catch {llength [get_cells -hier -quiet -filter "REF_NAME =~ $pat"]} n]} { return 0 }
-    return $n
-}
-
 # JSON 字符串转义。
 #
 # 旧实现用白名单 regsub 把字符类之外的东西全删掉, 造成两类损坏:
@@ -356,6 +396,105 @@ foreach x $xdc_files {
 }
 set IO_WAIVE [expr {$io_constrained ? {} : {NSTD-1 UCIO-1}}]
 
+# In the repository the skill lives under packs/fpga/skills; the installed
+# plugin keeps it under skills. Resolve against this script, independent of cwd.
+set physical_checker {}
+for {set dir [file dirname [file normalize [info script]]]} {1} {set dir [file dirname $dir]} {
+    set candidate [file join $dir core engine scripts hdl-physical-preflight.cjs]
+    if {[file isfile $candidate]} { set physical_checker $candidate ; break }
+    if {[file dirname $dir] eq $dir} { break }
+}
+
+proc check_board_ports {} {
+    global CFG
+    if {$CFG(max_board_ports) eq ""} { return }
+    set actual [llength [get_ports -quiet]]
+    if {$actual > $CFG(max_board_ports)} {
+        die "board I/O budget exceeded: $actual exported bits > $CFG(max_board_ports); review wrapper and target package" 1
+    }
+}
+
+proc capture_setup {stage dir {failing ""} {publish 1}} {
+    global CFG RESULT physical_checker
+    foreach suffix {coverage.json endpoints.tsv families.tsv} {
+        file delete [file join $dir ${stage}_setup_$suffix]
+    }
+    if {$publish} { dict set RESULT($stage) attribution_status unverified }
+    if {$failing eq "null"} {return}
+    if {[catch {
+        if {$failing eq ""} {
+            set failing [exec node $physical_checker --tcl-setup-count [file join $dir ${stage}_timing_summary.rpt]]
+        }
+        export_setup_families [file join $dir ${stage}_setup_families.tsv] $failing $CFG(top)
+        set coverage [exec node $physical_checker --seal-setup $dir $stage]
+    } error]} { die "setup endpoint attribution $stage: $error" 1 }
+    puts "\[flow\] $stage $coverage"
+    if {$publish} { set RESULT($stage) [dict merge $RESULT($stage) $coverage] }
+    if {[dict get $coverage attribution_status] ne "complete"} {
+        note_fail $stage "incomplete setup attribution: $coverage"
+    }
+}
+
+proc physical_gate {stage reports {completed 0}} {
+    global CFG physical_checker RESULT
+    if {$physical_checker eq ""} { die "Vivado physical preflight script missing" }
+    set args [list --reports $reports --stage $stage --scope [expr {$CFG(mode) eq "ooc" ? "ooc" : "board"}] --top $CFG(top) --part $CFG(part)]
+    lappend args --require-setup-inventory
+    if {$stage eq "route"} { lappend args --require-cdc }
+    if {$stage eq "route" && $CFG(bus_skew_contract) ne ""} {
+        set report [file join $reports route_bus_skew.rpt]
+        file delete $report
+        required_report bus_skew [list report_bus_skew -file $report]
+        lappend args --bus-skew-contract $CFG(bus_skew_contract)
+    }
+    if {$stage eq "synth"} {
+        foreach {option key} {--min-wns min_synth_wns --min-whs min_synth_whs} {
+            if {$CFG($key) ne ""} { lappend args $option $CFG($key) }
+        }
+    }
+    if {[catch {exec node $physical_checker {*}$args} summary]} {
+        if {$completed} { note_fail $stage "physical preflight: $summary" ; return }
+        die "physical preflight $stage: $summary" 1
+    }
+    puts "\[flow\] physical preflight $stage: $summary"
+    if {$stage eq "route" && $CFG(bus_skew_contract) ne ""} { set RESULT(route_preflight) $summary }
+}
+
+# Resumed jobs may point at legacy or replaced checkpoints. Query the loaded
+# netlist before consuming another expensive stage, never trust adjacent reports.
+proc preflight_resumed {stage} {
+    global RPT
+    set prev [dict get {opt synth place opt route place bitstream route} $stage]
+    set dir [file join $RPT resume_$prev]
+    file mkdir $dir
+    check_board_ports
+    report_timing_summary -delay_type min_max -report_unconstrained -max_paths 1 -file $dir/${prev}_timing_summary.rpt
+    report_drc -file $dir/${prev}_drc.rpt
+    if {$prev in {synth route}} { report_utilization -hierarchical -file $dir/${prev}_utilization.rpt }
+    if {$prev eq "route"} {
+        report_route_status -file $dir/route_status.rpt
+        native_cdc $dir/route_cdc.rpt
+    }
+    capture_setup $prev $dir "" 0
+    physical_gate $prev $dir
+    if {$prev ne "route" && [dict get [native_cdc $dir/${prev}_cdc.rpt] critical] > 0} {
+        die "CDC critical crossings in resumed checkpoint" 1
+    }
+}
+
+proc native_resources {report} {
+    global physical_checker
+    if {[catch {exec node $physical_checker --tcl-resources $report} result]} { die "native utilization: $result" 1 }
+    return $result
+}
+
+proc native_cdc {report} {
+    global physical_checker
+    if {[catch {report_cdc -details -file $report} e]} { die "required CDC report failed: $e" 1 }
+    if {[catch {exec node $physical_checker --tcl-cdc $report} counts]} { die "native CDC: $counts" 1 }
+    return $counts
+}
+
 #------------------------------------------------------------------------------
 # §5 读源 / 读 DCP
 #------------------------------------------------------------------------------
@@ -367,7 +506,7 @@ proc read_sources {} {
     if {[llength $sv_files]  > 0} { read_verilog -sv $sv_files }
     if {[llength $v_files]   > 0} { read_verilog     $v_files  }
     if {[llength $vhd_files] > 0} { read_vhdl        $vhd_files }
-    foreach x $xdc_files { read_xdc $x }
+    foreach x $xdc_files { read_xdc [list $x] }
     if {[llength $xdc_files] == 0} {
         puts "\[flow\] WARNING: 无 XDC 约束 — 时序数字不可信，本次只有资源数据有效"
     }
@@ -384,6 +523,7 @@ proc resume_from {stage} {
     }
     puts "\[flow\] 从检查点续跑: $f"
     open_checkpoint $f
+    preflight_resumed $stage
 }
 
 #------------------------------------------------------------------------------
@@ -402,21 +542,34 @@ proc note_fail {stage why} {
     }
 }
 
+proc bind_generics {} {
+    global GENERICS RESULT
+    # Vivado can finish successfully after ignoring an unknown top-level parameter.
+    if {[llength $GENERICS] && [get_msg_config -id {Synth 8-3301} -count] > 0} {
+        die "Vivado reported unused top level parameter/generic (Synth 8-3301); requested: $GENERICS" 1
+    }
+    set RESULT(generics) $GENERICS
+}
+
 #--- rtlcheck: 只 elaborate，秒级抓方法学违规 --------------------------------
 proc do_rtlcheck {} {
     global CFG RPT DEFINES INCDIRS GENERICS IO_WAIVE RESULT
     puts "\[flow\] === rtlcheck: elaborate + RTL DRC ==="
     read_sources
     set a [list -top $CFG(top) -part $CFG(part) -rtl]
+    if {$CFG(mode) eq "ooc"} { lappend a -mode out_of_context }
     foreach d $DEFINES  { lappend a -verilog_define $d }
-    foreach g $GENERICS { lappend a -generic $g }
+    if {[llength $GENERICS]} { lappend a -generic $GENERICS }
     if {[llength $INCDIRS] > 0} { lappend a -include_dirs $INCDIRS }
     # -rtl_skip_mlo 在部分版本上不存在，失败就退回不带该选项的调用
-    if {[catch {synth_design {*}$a -rtl_skip_mlo}]} {
+    if {[catch {synth_design {*}$a -rtl_skip_mlo} e]} {
+        if {![string match -nocase "*rtl_skip_mlo*" $e]} { die "elaborate 失败: $e" }
         if {[catch {synth_design {*}$a} e]} { die "elaborate 失败: $e" }
     }
-    safe_report rtl_drc         "report_drc         -file $RPT/rtl_drc.rpt"
-    safe_report rtl_methodology "report_methodology -file $RPT/rtl_methodology.rpt"
+    bind_generics
+    check_board_ports
+    required_report rtl_drc [list report_drc -file $RPT/rtl_drc.rpt]
+    required_report rtl_methodology [list report_methodology -file $RPT/rtl_methodology.rpt]
     set drc [count_viols {get_drc_violations -quiet} $IO_WAIVE]
     set mth [count_viols {get_methodology_violations -quiet} $IO_WAIVE]
     set crit [expr {[dict get $drc Critical] + [dict get $mth Critical]}]
@@ -428,40 +581,53 @@ proc do_rtlcheck {} {
 }
 
 #--- synth: 综合 + 全套证据报告 ----------------------------------------------
+source [file join [file dirname [info script]] timing_families.tcl]
 proc do_synth {} {
-    global CFG RPT DCP DEFINES INCDIRS GENERICS IO_WAIVE RESULT
+    global CFG RPT DCP DEFINES INCDIRS GENERICS IO_WAIVE RESULT physical_checker
     puts "\[flow\] === synth: synth_design ==="
     read_sources
     set a [list -top $CFG(top) -part $CFG(part)]
     if {$CFG(mode) eq "ooc"}      { lappend a -mode out_of_context }
     if {$CFG(directive) ne ""}    { lappend a -directive $CFG(directive) }
     foreach d $DEFINES  { lappend a -verilog_define $d }
-    foreach g $GENERICS { lappend a -generic $g }
+    if {[llength $GENERICS]} { lappend a -generic $GENERICS }
     if {[llength $INCDIRS] > 0} { lappend a -include_dirs $INCDIRS }
     if {[catch {synth_design {*}$a} e]} { die "synth_design 失败: $e" }
-    write_checkpoint -force $DCP/post_synth.dcp
-
-    safe_report utilization       "report_utilization -hierarchical -file $RPT/synth_utilization.rpt"
-    safe_report ram_utilization   "report_ram_utilization -file $RPT/synth_ram_utilization.rpt"
-    safe_report timing_summary    "report_timing_summary -delay_type min_max -report_unconstrained -max_paths 10 -file $RPT/synth_timing_summary.rpt"
-    safe_report check_timing      "check_timing -verbose -file $RPT/synth_check_timing.rpt"
-    safe_report clock_networks    "report_clock_networks -file $RPT/synth_clock_networks.rpt"
-    safe_report clock_interaction "report_clock_interaction -delay_type min_max -file $RPT/synth_clock_interaction.rpt"
-    safe_report control_sets      "report_control_sets -verbose -file $RPT/synth_control_sets.rpt"
-    safe_report high_fanout       "report_high_fanout_nets -fanout_greater_than 200 -max_nets 50 -file $RPT/synth_high_fanout.rpt"
-    safe_report qor_suggestions   "report_qor_suggestions -file $RPT/synth_qor_suggestions.rpt"
-    safe_report drc               "report_drc         -file $RPT/synth_drc.rpt"
-    safe_report methodology       "report_methodology -file $RPT/synth_methodology.rpt"
-
-    set cdc_crit 0 ; set cdc_warn 0 ; set cdc_parsed 0
-    if {[safe_report cdc "report_cdc -details -file $RPT/synth_cdc.rpt"]} {
-        if {![catch {set fh [open $RPT/synth_cdc.rpt r]}]} {
-            set t [read $fh] ; close $fh
-            set cdc_crit [regexp -all -line {^\s*\|\s*Critical\s*\|} $t]
-            set cdc_warn [regexp -all -line {^\s*\|\s*Warning\s*\|}  $t]
-            set cdc_parsed 1
+    bind_generics
+    check_board_ports
+    set checkpoint $DCP/post_synth.dcp
+    if {[catch {write_checkpoint -force $checkpoint} e]} { die "post-synthesis checkpoint: $e" 1 }
+    set timing_report $RPT/synth_timing_summary.rpt
+    required_report timing_summary [list report_timing_summary -delay_type min_max -report_unconstrained -max_paths 10 -file $timing_report]
+    if {[catch {exec node $physical_checker --tcl-synth-timing $timing_report $checkpoint $RPT/synth_timing.json} timing]} {
+        die "post-synthesis timing evidence: $timing" 1
+    }
+    set RESULT(synth) [dict merge $timing [list synth_design_completed true report_mode $CFG(synth_reports)]]
+    if {$CFG(synth_reports) eq "full"} {
+        foreach {key type} {wns max whs min} {
+            if {[dict get $timing $key] eq "null"} { dict set RESULT(synth) $key [get_slack $type] }
         }
     }
+    puts "\[flow\] synth_design completed | $timing | checkpoint=$checkpoint | $RPT/synth_timing.json"
+    flush stdout
+    capture_setup synth $RPT [dict get $timing failing_setup_endpoints]
+    required_report utilization [list report_utilization -hierarchical -file $RPT/synth_utilization.rpt]
+    required_report drc [list report_drc -file $RPT/synth_drc.rpt]
+    set resources [native_resources $RPT/synth_utilization.rpt]
+    if {[stage_idx $CFG(to)] > [stage_idx synth]} { physical_gate synth $RPT }
+    if {$CFG(synth_reports) eq "full"} {
+        safe_report ram_utilization [list report_ram_utilization -file $RPT/synth_ram_utilization.rpt]
+        safe_report check_timing [list check_timing -verbose -file $RPT/synth_check_timing.rpt]
+        safe_report clock_networks [list report_clock_networks -file $RPT/synth_clock_networks.rpt]
+        safe_report clock_interaction [list report_clock_interaction -delay_type min_max -file $RPT/synth_clock_interaction.rpt]
+        safe_report control_sets [list report_control_sets -verbose -file $RPT/synth_control_sets.rpt]
+        safe_report high_fanout [list report_high_fanout_nets -fanout_greater_than 200 -max_nets 50 -file $RPT/synth_high_fanout.rpt]
+        safe_report qor_suggestions [list report_qor_suggestions -file $RPT/synth_qor_suggestions.rpt]
+    }
+    required_report methodology [list report_methodology -file $RPT/synth_methodology.rpt]
+
+    set cdc [native_cdc $RPT/synth_cdc.rpt]
+    set cdc_crit [dict get $cdc critical]
 
     set drc [count_viols {get_drc_violations -quiet} $IO_WAIVE]
     set mth [count_viols {get_methodology_violations -quiet} $IO_WAIVE]
@@ -469,22 +635,25 @@ proc do_synth {} {
     set errs [expr {[dict get $drc Error]    + [dict get $mth Error]}]
 
     set n_ctrl "null"
-    if {![catch {set cs [report_control_sets -return_string]}]} {
+    if {$CFG(synth_reports) eq "full" && ![catch {set cs [report_control_sets -return_string]}]} {
         if {[regexp {Total control sets\s*\|\s*(\d+)} $cs -> m]} { set n_ctrl $m }
     }
 
-    set RESULT(synth) [list \
-        wns [get_slack max] whs [get_slack min] \
-        lut [cell_count {LUT*}] ff [cell_count {FD*}] \
-        bram [cell_count {RAMB*}] uram [cell_count {URAM*}] \
-        dsp [cell_count {DSP*}] srl [cell_count {SRL*}] \
+    set RESULT(synth) [list {*}$RESULT(synth) \
+        {*}$resources \
         control_sets $n_ctrl \
-        cdc_parsed $cdc_parsed cdc_critical $cdc_crit cdc_warning $cdc_warn \
+        cdc_parsed 1 cdc_critical $cdc_crit cdc_warning [dict get $cdc warning] \
         critical $crit error $errs \
         items [concat [dict get $drc items] [dict get $mth items]] \
         waived [concat [dict get $drc waived] [dict get $mth waived]]]
 
-    if {$crit + $errs > 0} { note_fail synth "综合后 critical=$crit error=$errs" }
+    if {$CFG(synth_reports) eq "quick" && [dict get $timing timing_met] ne "true"} {
+        note_fail synth "estimated timing not confirmed: $timing"
+    }
+    if {$crit + $errs > 0} {
+        note_fail synth "综合后 critical=$crit error=$errs"
+        if {[stage_idx $CFG(to)] > [stage_idx synth]} { die "synthesis physical evidence blocked implementation" 1 }
+    }
 }
 
 #--- opt / place / route ------------------------------------------------------
@@ -504,9 +673,10 @@ proc do_place {} {
     if {[catch {place_design {*}$a} e]} { die "place_design 失败: $e" }
     if {$CFG(phys_opt)} { catch {phys_opt_design} }
     write_checkpoint -force $DCP/post_place.dcp
-    safe_report place_timing "report_timing_summary -delay_type min_max -report_unconstrained -max_paths 10 -file $RPT/place_timing_summary.rpt"
-    safe_report place_util   "report_utilization -hierarchical -file $RPT/place_utilization.rpt"
+    required_report place_timing [list report_timing_summary -delay_type min_max -report_unconstrained -max_paths 10 -file $RPT/place_timing_summary.rpt]
+    required_report place_util [list report_utilization -hierarchical -file $RPT/place_utilization.rpt]
     set RESULT(place) [list wns [get_slack max] whs [get_slack min]]
+    capture_setup place $RPT
 }
 
 proc do_route {} {
@@ -515,15 +685,23 @@ proc do_route {} {
     set a {}
     if {$CFG(impl_directive) ne ""} { lappend a -directive $CFG(impl_directive) }
     if {[catch {route_design {*}$a} e]} { die "route_design 失败: $e" }
-    if {$CFG(phys_opt)} { catch {phys_opt_design} }
+    if {$CFG(phys_opt) && $CFG(post_route_phys_opt)} {
+        if {[catch {phys_opt_design} e]} { die "post-route phys_opt_design failed: $e" }
+    }
     write_checkpoint -force $DCP/post_route.dcp
 
-    safe_report route_timing "report_timing_summary -delay_type min_max -report_unconstrained -max_paths 10 -file $RPT/route_timing_summary.rpt"
-    safe_report route_util   "report_utilization -hierarchical -file $RPT/route_utilization.rpt"
-    safe_report route_drc    "report_drc -file $RPT/route_drc.rpt"
-    safe_report route_status "report_route_status -file $RPT/route_status.rpt"
-    safe_report power        "report_power -file $RPT/power.rpt"
-    safe_report methodology  "report_methodology -file $RPT/route_methodology.rpt"
+    foreach {label name command} {
+        route_timing route_timing_summary {report_timing_summary -delay_type min_max -report_unconstrained -max_paths 10}
+        route_util route_utilization {report_utilization -hierarchical}
+        route_drc route_drc {report_drc}
+        route_status route_status {report_route_status}
+    } {
+        required_report $label [list {*}$command -file $RPT/$name.rpt]
+    }
+    set resources [native_resources $RPT/route_utilization.rpt]
+    set cdc [native_cdc $RPT/route_cdc.rpt]
+    safe_report power [list report_power -file $RPT/power.rpt]
+    required_report methodology [list report_methodology -file $RPT/route_methodology.rpt]
 
     # 布线后功耗才有意义（布局布线决定了走线电容），综合阶段的估算参考价值很低
     set pwr "null"
@@ -533,13 +711,13 @@ proc do_route {} {
 
     set drc [count_viols {get_drc_violations -quiet} $IO_WAIVE]
     set mth [count_viols {get_methodology_violations -quiet} $IO_WAIVE]
-    set crit [expr {[dict get $drc Critical] + [dict get $mth Critical]}]
+    set crit [expr {[dict get $drc Critical] + [dict get $mth Critical] + [dict get $cdc critical]}]
     set errs [expr {[dict get $drc Error]    + [dict get $mth Error]}]
 
     set wns [get_slack max] ; set whs [get_slack min]
     set RESULT(route) [list wns $wns whs $whs power_w $pwr \
-        lut [cell_count {LUT*}] ff [cell_count {FD*}] \
-        bram [cell_count {RAMB*}] uram [cell_count {URAM*}] dsp [cell_count {DSP*}] \
+        {*}$resources \
+        cdc_parsed 1 cdc_critical [dict get $cdc critical] cdc_warning [dict get $cdc warning] \
         critical $crit error $errs \
         items [concat [dict get $drc items] [dict get $mth items]] \
         waived [concat [dict get $drc waived] [dict get $mth waived]]]
@@ -548,6 +726,8 @@ proc do_route {} {
     # 布线后时序为负 = 这个设计上板会失败，是比综合阶段严重得多的信号
     if {$wns ne "null" && $wns < 0} { note_fail route "布线后 WNS=$wns ns < 0，时序未收敛" }
     if {$whs ne "null" && $whs < 0} { note_fail route "布线后 WHS=$whs ns < 0，保持时间违例" }
+    capture_setup route $RPT
+    physical_gate route $RPT 1
 }
 
 #--- bitstream ----------------------------------------------------------------
@@ -583,7 +763,7 @@ proc kv_json {stage} {
     foreach {k v} $d {
         if {$k eq "items" || $k eq "waived"} {
             lappend parts "\"$k\": \[[json_str_list $v 29]\]"
-        } elseif {$v eq "null" || [string is double -strict $v] || $v eq "0" || $v eq "1"} {
+        } elseif {$v eq "null" || ($k in {synth_design_completed timing_met} && $v in {true false}) || [string is double -strict $v] || $v eq "0" || $v eq "1"} {
             lappend parts "\"$k\": $v"
         } else {
             lappend parts "\"$k\": \"[json_esc $v]\""
@@ -624,6 +804,7 @@ proc emit_summary {{fatal ""}} {
     append json "  \"part\": \"[json_esc [_gv CFG(part) {}]]\",\n"
     append json "  \"architecture\": \"[json_esc [_gv ARCH {}]]\",\n"
     append json "  \"mode\": \"[json_esc [_gv CFG(mode) default]]\",\n"
+    append json "  \"generics\": \[[json_str_list [_gv RESULT(generics) {}] end]\],\n"
     append json "  \"ok\": [expr {$ok ? "true" : "false"}],\n"
     append json "  \"aborted\": [expr {$fatal ne "" ? "true" : "false"}],\n"
     append json "  \"stages_requested\": \"[json_esc [_gv CFG(from) {}]..[_gv CFG(to) {}]]\",\n"
@@ -635,6 +816,7 @@ proc emit_summary {{fatal ""}} {
     append json "  \"opt\": [kv_json opt],\n"
     append json "  \"place\": [kv_json place],\n"
     append json "  \"route\": [kv_json route],\n"
+    if {[info exists RESULT(route_preflight)]} { append json "  \"route_preflight\": $RESULT(route_preflight),\n" }
     append json "  \"bitstream\": [kv_json bitstream],\n"
     append json "  \"skipped_reports\": \[[json_str_list [_gv SKIPPED_REPORTS {}] 19]\],\n"
     append json "  \"blocking\": \[[json_str_list $blocking 19]\],\n"
@@ -662,6 +844,17 @@ set i_from [stage_idx $CFG(from)]
 set i_to   [stage_idx $CFG(to)]
 set ran {}
 
+if {$CFG(retry_baseline) ne "" || $CFG(retry_candidate) ne "" || $CFG(retry_family) ne ""} {
+    if {$CFG(retry_baseline) eq "" || $CFG(retry_candidate) eq "" || $CFG(retry_family) eq ""} {
+        die "implementation retry requires -retry-baseline DIR -retry-candidate DIR -retry-family FAMILY"
+    }
+    set scope [expr {$CFG(mode) eq "ooc" ? "ooc" : "board"}]
+    if {[catch {exec node $physical_checker --retry-only --scope $scope --stage route --top $CFG(top) --part $CFG(part) \
+            --previous-reports $CFG(retry_baseline) --reports $CFG(retry_candidate) --retry-family $CFG(retry_family)} response]} {
+        die "physical retry: $response" 1
+    }
+}
+
 # rtlcheck 会建立一个 elaborate 后的设计，和后续综合不共存；两者都要时分开跑
 if {$i_from == 0 && $i_to > 0} {
     do_rtlcheck
@@ -687,7 +880,7 @@ if {$i_from <= $i_to} {
             bitstream { do_bitstream }
         }
         lappend ran $s
-        if {$GATE_FAIL && $CFG(fail_fast)} { break }
+        if {$GATE_FAIL && ($CFG(fail_fast) || $s eq "route")} { break }
     }
 }
 

@@ -10,6 +10,8 @@ const {spawnSync} = require('node:child_process');
 const {submitJob, readJob, waitJob, workflowEnvironment} = require('./lib/workflow-job.cjs');
 const {atomicWriteJson,withFileLockSync} = require('./lib/project-scope.cjs');
 const {projectFile,expandLocalSources} = require('./lib/hdl-phase-readiness.cjs');
+const {routeRetryGuard} = require('./lib/hdl-route-retries.cjs');
+const {fullyRouted} = require('./hdl-physical-preflight.cjs');
 const {resolvePackAsset} = require('./lib/pack-config.cjs');
 const {parseArgs: gateArgs,checkGolden,checkRedlines} = require('./hdl-evidence-gate.cjs');
 const {buildWorkflowContext} = require('./agent-context-budget.cjs');
@@ -58,9 +60,10 @@ function timingReceipt(data, profile, runDir, {projectRoot, startedAtMs} = {}) {
       data.constrained !== true || (profile.requireIoConstraints && data.io_constrained !== true)) failures.push('missing implementation scope or constraints');
   const metrics = ['lut','ff','bram','uram','dsp','srl'];
   const resources = Object.fromEntries(metrics.map(k => [k,area[k]]));
-  if (!metrics.every(k => integer(resources[k]))) failures.push('missing resource metrics');
+  const quantity = (key, value) => key === 'bram' ? integer(value * 2) && typeof value === 'number' : integer(value);
+  if (!metrics.every(k => quantity(k,resources[k]))) failures.push('missing resource metrics');
   for (const [key,limit] of Object.entries(profile.resourceLimits || {})) {
-    if (!Object.hasOwn(resources,key) || !integer(limit) || resources[key] > limit) failures.push('resource limit: '+key);
+    if (!Object.hasOwn(resources,key) || !quantity(key,limit) || resources[key] > limit) failures.push('resource limit: '+key);
   }
   const mandatoryChecks = requiredStages.filter(s => ['rtlcheck','synth','route'].includes(s));
   const optionalChecks = requiredStages.filter(s => ['opt','place'].includes(s));
@@ -91,15 +94,13 @@ function timingReceipt(data, profile, runDir, {projectRoot, startedAtMs} = {}) {
         }
       }
     }
-    const count = metric => Number(new RegExp('# of '+metric+'\\.*\\s*:\\s*(\\d+)\\s*:','i').exec(text)?.[1]);
-    const total = count('routable nets');
-    if (!(total > 0 && total === count('fully routed nets') && count('nets with routing errors') === 0)) {
+    if (!fullyRouted(text)) {
       failures.push('missing or incomplete route status report for this run');
     }
   }
   const report = {top:data.top,part:data.part,ok:data.ok,stages_run:stages,rtlcheck:data.rtlcheck,
     synth:data.synth,route:data.route,blocking:data.blocking,skipped_reports:data.skipped_reports};
-  for (const key of ['tool','vivado_version','aborted','constrained','io_constrained','report_dir','opt','place']) {
+  for (const key of ['tool','vivado_version','aborted','constrained','io_constrained','report_dir','opt','place','route_preflight']) {
     if (data[key] !== undefined) report[key] = data[key];
   }
   return {tool_available:true,flow_ran:true,ok:data.ok === true && !failures.length,
@@ -148,22 +149,28 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
       return observed.get(key);
     });
   }
-  function describe(profile, contract) {
-    if (!profile || !path.isAbsolute(profile.executable || '') || !Array.isArray(profile.args) ||
-        !Array.isArray(profile.inputs) || !profile.inputs.length || !profile.version?.trim()) throw new Error('Incomplete approved tool profile');
-    const executable = fs.realpathSync.native(profile.executable);
-    fs.accessSync(executable,fs.constants.X_OK);
-    const stat = fs.statSync(executable);
-    const declared = [...new Set([...profile.inputs,...(profile.constraints || [])])];
+  function consumerInputs(profile) {
+    const declared = [...new Set([...profile.inputs,...(profile.constraints || []),
+      ...(profile.stage === 'route' && profile.busSkewContract ? [profile.busSkewContract] : [])])];
     for (const rel of declared) {
       if (!projectFile(root,rel)) throw new Error('Missing or out-of-project input: '+rel);
     }
-    const inputs = {};
+    const inputs = profile.vectorExport === undefined ? {} :
+      require('./lib/hdl-vector-export.cjs').verifiedVectorOutputs(root,profile.vectorExport,projectFile);
     for (const rel of expandLocalSources(root,declared).sort()) {
       const file = projectFile(root,rel);
       if (!file) throw new Error('Missing or out-of-project input: '+rel);
       inputs[rel] = hash(fs.readFileSync(file));
     }
+    return inputs;
+  }
+  function describe(profile, contract, knownInputs) {
+    if (!profile || !path.isAbsolute(profile.executable || '') || !Array.isArray(profile.args) ||
+        !Array.isArray(profile.inputs) || !profile.inputs.length || !profile.version?.trim()) throw new Error('Incomplete approved tool profile');
+    const executable = fs.realpathSync.native(profile.executable);
+    fs.accessSync(executable,fs.constants.X_OK);
+    const stat = fs.statSync(executable);
+    const inputs = knownInputs || consumerInputs(profile);
     const env = workflowEnvironment(profile.env);
     return hash(JSON.stringify({contract,profile,inputs,executable,size:stat.size,mtime:stat.mtimeMs,env,tools:toolVersions(profile,env)}));
   }
@@ -188,20 +195,47 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
         job.evidencePath !== record.evidencePath || !job.evidencePath || !fs.existsSync(job.evidencePath) ||
         hash(JSON.stringify(json(job.evidencePath))) !== record.evidenceDigest) throw new Error('STALE job evidence: '+name);
   }
+  function checkReleaseProfile(target) {
+    const profile = profiles.vivado;
+    if (!['board','ooc'].includes(target?.scope) || !ident(target.top) || !target.part ||
+        profile?.top !== target.top || profile.part !== target.part || (profile.scope || 'board') !== target.scope ||
+        profile.stage !== 'route' || !Array.isArray(profile.constraints) || !profile.constraints.length ||
+        (target.busSkewContract && profile.busSkewContract !== target.busSkewContract))
+      throw new Error('Physical release requires an approved Vivado route profile matching signed top, part, scope and constraints');
+  }
   async function workflowAction(req) {
     if (fs.realpathSync.native(path.resolve(req.projectRoot)) !== root) throw new Error('Project scope differs from the authorized root');
     if (req.kind === 'evidence') {
       const args = req.argv;
       if (!Array.isArray(args)) throw new Error('Gate argv is required');
       const opts = gateArgs(args);
-      if (!opts.error && !opts.rtlReady && !opts.fixedPoint && !opts.arch && !opts.checklist) {
+      if (!opts.error && !opts.systemPhase && !opts.rtlReady && !opts.fixedPoint && !opts.arch && !opts.checklist) {
         for (const mod of opts.modules) {
           if (!ident(mod)) throw new Error('Invalid module identifier');
           if (Object.hasOwn(profiles.simulate || {},mod)) checkAccepted('sim-'+mod,profiles.simulate[mod],'02_sim/check_results/'+mod+'.json');
         }
         if (opts.golden && profiles.golden) checkAccepted('golden',profiles.golden,'var/workflow/golden-preflight.json');
       }
-      return evidenceGate(root,args);
+      const report = evidenceGate(root,args);
+      if (opts.systemPhase === 'design' && report.ok) {
+        const {releaseTarget} = JSON.parse(report.gateJson).system;
+        if (releaseTarget) checkReleaseProfile(releaseTarget);
+      }
+      if (report.ok && ['integration','result','regression'].includes(opts.systemPhase)) {
+        const {releaseTarget} = JSON.parse(report.gateJson).system;
+        if (releaseTarget?.scope === 'board') {
+          checkReleaseProfile(releaseTarget);
+          const simulation = json(projectFile(root,'06_doc/simulation-profile.json')).simulation;
+          require('./lib/hdl-system-evidence.cjs').checkBoardCompileScope(root,releaseTarget,simulation,
+            Object.keys(consumerInputs(profiles.vivado)));
+        }
+      }
+      if (opts.systemPhase === 'vectors' && report.ok && profiles.regression) {
+        const {system} = JSON.parse(report.gateJson);
+        const missing = system.cases.filter(id => !profiles.regression.cases?.includes(id));
+        if (missing.length) throw new Error('Approved regression job does not cover: '+missing.join(', '));
+      }
+      return report;
     }
     if (req.kind === 'module-order') {
       if (!Array.isArray(req.modules) || !req.modules.length || !req.modules.every(ident)) throw new Error('Invalid module list');
@@ -345,6 +379,10 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
     if (!workflowAction.supports(req.kind)) throw new Error('Unsupported HDL action: '+req.kind);
     const profile = sim ? profiles.simulate[req.module] : profiles[req.kind];
     const name = sim ? 'sim-'+req.module : req.kind;
+    if (req.kind === 'vivado' && req.releaseTarget) {
+      if (req.system !== true) throw new Error('Physical release requires full system verification');
+      checkReleaseProfile(req.releaseTarget);
+    }
     if ((sim || req.kind === 'vivado') && !ident(profile?.top)) throw new Error('Approved top is required: '+name);
     if (sim && profile.minComparedPoints !== undefined && (!Number.isSafeInteger(profile.minComparedPoints) || profile.minComparedPoints < 1)) {
       throw new Error('minComparedPoints must be a positive integer');
@@ -359,18 +397,28 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
       throw new Error('Full regression requires explicit modules and mandatory cases');
     }
     const contract = sim ? {module:req.module,top:profile.top} : req.kind === 'golden' ? req.baseline :
-      regression ? {modules:req.modules,cases:profile.cases,signoffId} : {top:profile.top,part:profile.part};
-    const inputDigest = describe(profile,contract);
+      regression ? {modules:req.modules,cases:profile.cases,signoffId,
+        ...(req.systemCases ? {p5Digest:req.p5Digest, registryDigest:req.registryDigest, systemCases:req.systemCases} : {})} : {top:profile.top,part:profile.part};
+    const routeInputs = req.kind === 'vivado' && profile.stage === 'route' ? consumerInputs(profile) : null;
+    if (routeInputs) require('./hdl-design-preflight.cjs').checkImplementationPorts(root,Object.keys(routeInputs));
+    const inputDigest = describe(profile,contract,routeInputs);
+    const retries = routeInputs && routeRetryGuard(state,root,profile,routeInputs,() => describe(profile,contract) === inputDigest);
     const attempt = req.attempt ?? 1;
     if (!Number.isSafeInteger(attempt) || attempt < 1) throw new Error('Invalid attempt');
     const maxEnvRetries = profile.environmentRetries ?? 1;
     if (!integer(maxEnvRetries) || maxEnvRetries > 2) throw new Error('environmentRetries must be 0, 1 or 2');
     let evidencePath, job, completed, envRetry = 0;
     for (;;) {
-      job = submitJob({stateDir:state,cwd:root,action:name,executable:profile.executable,args:profile.args,
-        inputDigest,attempt,timeoutMs:profile.timeoutMs ?? 3600000,env:profile.env,
-        evidenceScope:hash(JSON.stringify([runId,envRetry])),recoverDead:recoverJobs === true});
+      const spec = {stateDir:state,cwd:root,action:name,executable:profile.executable,args:profile.args,
+        inputDigest,attempt,timeoutMs:profile.timeoutMs ?? 3600000,env:regression && req.systemCases ?
+          {...profile.env,HARNESS_P5_DIGEST:req.p5Digest,HARNESS_REGISTRY_DIGEST:req.registryDigest} : profile.env,
+        evidenceScope:hash(JSON.stringify([runId,envRetry])),recoverDead:recoverJobs === true};
+      const admitted = retries ? await retries.submit(spec) : {job:submitJob(spec)};
+      if (admitted.reason) return {executed:false,verified:false,ok:false,tool_available:true,flow_ran:false,
+        failureKind:'physical',reason:admitted.reason,blocking_items:[admitted.reason],previousJobs:admitted.previousJobs};
+      job = admitted.job;
       completed = await waitJob(state,job.jobId);
+      if (retries) retries.finish();
       evidencePath = completed.evidencePath;
       if (!evidencePath) break;
       if (completed.status !== 'failed' || envRetry >= maxEnvRetries || fs.existsSync(evidencePath) ||
@@ -390,6 +438,12 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
     let data;
     try { data = json(evidencePath); } catch {}
     if (completed.status !== 'succeeded' || completed.exitCode !== 0) {
+      if (req.kind === 'vivado' && completed.status === 'failed' && data?.tool === 'vivado_flow' &&
+          data.top === profile.top && data.part === profile.part && Array.isArray(data.stages_run)) {
+        const observed = timingReceipt(data,profile,path.dirname(evidencePath),{projectRoot:root,startedAtMs:Date.parse(completed.startedAt)});
+        return {...ref,...observed,executed:true,ok:false,verified:false,flow_ran:true,failureKind:'physical',
+          reason:observed.blocking_items.join('; ') || ('Vivado exit '+completed.exitCode)};
+      }
       if (sim && data?.module === req.module && data.status === 'FAIL' && integer(data.mismatches) && data.mismatches > 0 &&
           Number.isSafeInteger(data.compared_points) && data.compared_points > 0) {
         return fail('functional','comparison failed: '+String(data.first_fail_at ?? req.module).slice(0,300));
@@ -400,14 +454,56 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
     }
     if (!data || typeof data !== 'object') return fail('insufficient','Missing fresh structured tool evidence');
     if (req.kind === 'vivado') {
+      const generics = profile.generics ?? [];
+      const measuredGenerics = data.generics ?? [];
+      if (!Array.isArray(generics) || !Array.isArray(measuredGenerics) ||
+          JSON.stringify(generics) !== JSON.stringify(measuredGenerics))
+        return fail('insufficient','Vivado generics differ from the approved profile');
       const startedAtMs = Date.parse(completed.startedAt || completed.submittedAt);
-      return {...ref,...timingReceipt(data,profile,path.dirname(evidencePath),{projectRoot:root,startedAtMs})};
+      const runDir = path.dirname(evidencePath);
+      const receipt = timingReceipt(data,profile,runDir,{projectRoot:root,startedAtMs});
+      const checkSkew = profile.stage === 'route' && profile.busSkewContract;
+      if (req.system === true || checkSkew || data[receipt.stage]?.attribution_status!==undefined) {
+        const dir = typeof data.report_dir === 'string' && path.resolve(runDir,data.report_dir);
+        if (!dir || !fs.existsSync(dir) || !inside(runDir,fs.realpathSync.native(dir))) return fail('insufficient','System physical reports missing from this run');
+        const scope = profile.scope || 'board';
+        if (!['default','ooc'].includes(data.mode) || (data.mode === 'ooc') !== (scope === 'ooc'))
+          return fail('insufficient','Vivado mode differs from approved physical scope');
+        const native = require('./hdl-physical-preflight.cjs').checkPhysicalReports(dir,{stage:receipt.stage,scope,
+          requireSetupInventory:true,stageSummary:data[receipt.stage],
+          part:profile.part,top:profile.top,requireCdc:true,minWns:profile.minWns ?? 0,minWhs:profile.minWhs ?? 0,
+          ...(checkSkew ? {busSkewContract:projectFile(root,profile.busSkewContract)} : {})});
+        if (!native.pass || native.metrics.wns !== receipt.wns_ns || native.metrics.whs !== receipt.whs_ns) {
+          const blockers = native.failures.length ? native.failures : ['summary timing mismatch'];
+          return {...ref,...receipt,executed:true,ok:false,verified:false,flow_ran:true,nativePhysical:native,
+            blocking_items:[...receipt.blocking_items,...blockers],reason:blockers.join('; ')};
+        }
+        if (['LUT','DSP','BRAM','URAM'].some(k=> native.metrics.resources?.[k] !== data[receipt.stage]?.[k.toLowerCase()]))
+          return fail('insufficient','Native utilization differs from '+receipt.stage+' summary');
+        if (checkSkew) {
+          const declared = data.route_preflight?.metrics?.busSkew;
+          if (!native.metrics.busSkew || declared?.contract_sha256 !== native.metrics.busSkew.contract_sha256 ||
+              declared?.report_sha256 !== native.metrics.busSkew.report_sha256) {
+            return fail('insufficient','Native bus skew report or contract differs from routed signoff');
+          }
+          receipt.busSkew = native.metrics.busSkew;
+        }
+        receipt.nativeScope = scope;
+      }
+      return {...ref,...receipt};
     }
     if (regression) {
+      if (req.systemCases) {
+        const {checkSystemRegression} = require('./lib/hdl-system-evidence.cjs');
+        const checked = checkSystemRegression(root,data,req.systemCases,req.p5Digest,req.registryDigest);
+        if (!checked.ok) return fail('insufficient',checked.failures.join('; '));
+      }
       const complete = data.status === 'PASS' && integer(data.compared_points) && data.compared_points > 0 &&
         data.mismatches === 0 && Array.isArray(data.modules) && req.modules.every(mod => data.modules.includes(mod)) &&
-        profile.cases.every(id => data.cases?.[id]?.status === 'PASS' && integer(data.cases[id].compared_points) && data.cases[id].compared_points > 0);
+        profile.cases.every(id => data.cases?.[id]?.status === 'PASS' && integer(data.cases[id].compared_points) && data.cases[id].compared_points > 0) &&
+        Object.values(data.cases || {}).every(row => row?.status === 'PASS' && (row.mismatches === undefined || row.mismatches === 0));
       if (!complete) return fail('insufficient','Missing passing module or mandatory case evidence');
+      if (req.systemCases) atomicWriteJson(publicationPath('var/workflow/p6/regression.json'),data,{retryBusyRename:true});
       return {...ref,ok:true,executed:true,verified:true,coverageComplete:true,compared_points:data.compared_points};
     }
     const relative = sim ? '02_sim/check_results/'+req.module+'.json' : 'var/workflow/golden-preflight.json';
@@ -421,10 +517,17 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
       if (checked.failures.length) return fail('insufficient',checked.failures.join('; ').slice(0,600));
     }
     const file = publicationPath(relative);
+    const evidenceDigest = hash(JSON.stringify(data));
     return withFileLockSync(file,() => {
       if (describe(profile,contract) !== inputDigest) return fail('insufficient','Inputs changed before delivery');
+      if (sim && profile.vectorExport !== undefined) {
+        const consumerHashes = consumerInputs(profile);
+        for (const [name,digest] of Object.entries(data.hashes ?? {})) {
+          if (Object.hasOwn(consumerHashes,name) && consumerHashes[name] !== digest) return fail('insufficient','Job consumed different input: '+name);
+        }
+        data = {...data,hashes:{...data.hashes,...consumerHashes},vectorExport:profile.vectorExport};
+      }
       const prior = fs.existsSync(stamp(name)) && json(stamp(name));
-      const evidenceDigest = hash(JSON.stringify(data));
       if (prior.jobId === ref.jobId) {
         if (prior.evidenceDigest !== evidenceDigest || !fs.existsSync(file) || hash(fs.readFileSync(file)) !== prior.artifactHash) {
           return fail('insufficient','Evidence changed after delivery');

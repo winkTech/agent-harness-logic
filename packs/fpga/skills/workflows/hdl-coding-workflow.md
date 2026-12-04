@@ -21,6 +21,8 @@ triggers:
 
 ## 核心原则
 
+多模块项目自动进入整机签收，单模块可用 `systemSignoff: true` 进入。工程输入、宿主回执和归档反例的复验命令见 [整机签收与提前拦截](hdl-coding/system-signoff.md)。
+
 **已有 Golden 的开工预检。** 从需求中提取原入口、必测工况和必须实跑的工具。把这些范围作为 `goldenBaseline` 传给执行器。示例为 `{"entry":"04_platform/runMain.m","cases":["QPSK","16QAM","64QAM"],"tools":["仿真器功能自检"]}`。可选工具的结果单列。
 
 手动分阶段时，将上述对象保存为项目的 `var/workflow/golden-scope.json`。运行原入口和各工况，保留原始日志。将结果写入同目录的 `golden-preflight.json`，记录 `entry`、运行时的 `entrySha256`、`exitCode`、`entryLog`，以及 `cases`（每项含 `name, source, compared, criterion, passed, log`）和 `tools`（每项含 `name, exitCode, log`）。日志为项目相对路径。正常工况用 `source: "normal"`，另在 `diagnostics` 记录强制对齐或旁路数据。通信接收机报告写清发收帧数、误码分子和分母、星座图与 EVM 参考、信噪比设定与实测值、工具实际完成的阶段，以及建议先做哪一步。

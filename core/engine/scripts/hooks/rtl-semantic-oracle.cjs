@@ -247,7 +247,14 @@ function analyzeRtl(content, filePath = '') {
 
   const hasClockedLogic = /\balways_ff\b|\bposedge\b|\bnegedge\b/.test(code);
   if (hasClockedLogic && !/\b(rst|reset|ri_rst|ri_reset|ri_rst_n|ri_reset_n)\b/i.test(code)) {
-    add('warning', 'reset-audit', 'Clocked RTL did not expose an obvious reset signal.');
+    const hasResetExemption = /\[复位豁免\]/.test(content)
+      || /\(\*\s*(?:ram_style|rom_style|shreg_extract)\b/i.test(content)
+      || /\b(?:logic|reg)\b[^;]*\[[^\]]+\]\s+[A-Za-z_][A-Za-z0-9_$]*\s*\[[^\]]+\]/.test(code);
+    const clockedText = (code.match(CLOCKED_BLOCK_RE) || []).join('\n');
+    const assignsControlLike = /\b[A-Za-z_0-9$]*(?:valid|ready|state|fsm|cnt|count|ptr|head|tail|grant|err|fault|done|busy)\b\s*(?:\[[^\]]*\])?\s*<=/i.test(clockedText);
+    if (!hasResetExemption && assignsControlLike) {
+      add('warning', 'reset-audit', 'Clocked RTL assigns control/state registers without exposing an obvious reset signal.');
+    }
   }
 
   // FPGA 域包实战红线扫描器（域包启用时生效；--packs core 下静默跳过）

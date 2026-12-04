@@ -84,7 +84,9 @@ async function runHdlWorkflow({args, projectRoot, stateDir, runId, signoffId = r
   let autogenSummary = null;
   if (autoHost === true) {
     const {buildAutoHostConfig} = require('./hdl-host-autogen.cjs');
-    const auto = buildAutoHostConfig({projectRoot, modules:args.modules, part:args.part || args.device});
+    const auto = buildAutoHostConfig({projectRoot, modules:args.modules, part:args.part || args.device,
+      top:args.top, scope:args.scope, generics:args.generics, stage:args.stage, synthReports:args.synthReports,
+      busSkewContract:args.busSkewContract});
     profiles = {
       ...auto.profiles,
       ...profiles,
@@ -115,6 +117,7 @@ async function runHdlWorkflow({args, projectRoot, stateDir, runId, signoffId = r
   const events = (type, data) => fs.appendFileSync(eventPath, JSON.stringify({type, runId, time:new Date().toISOString(), ...data})+'\n');
   if (autogenSummary) events('auto-host',{digest:autogenSummary.digest,boundSimulateModules:autogenSummary.boundSimulateModules,vivadoBound:autogenSummary.vivadoBound});
   const observations = [];
+  const evidenceTrail = [];
   const record = item => {
     observations.push(item);
     fs.appendFileSync(usagePath, JSON.stringify(item)+'\n');
@@ -208,6 +211,8 @@ async function runHdlWorkflow({args, projectRoot, stateDir, runId, signoffId = r
       const disposition = result.disposition || (result.executed === true ? 'executed' : undefined);
       const evidencePath = result.evidencePath && fs.existsSync(result.evidencePath) ? result.evidencePath : null;
       events('action-end',{...tags, ok:result.ok, jobId:result.jobId, disposition, evidencePath, verified:result.verified === true});
+      if (request.kind === 'evidence' || result.jobId)
+        evidenceTrail.push({...tags,ok:result.ok,disposition,evidencePath,jobId:result.jobId,failures:result.failures || result.blocking_items});
       return result;
     } catch (err) {
       events('action-error',{...tags, message:String(err.message).slice(0,600)});
@@ -241,9 +246,13 @@ async function runHdlWorkflow({args, projectRoot, stateDir, runId, signoffId = r
     status = checkpoint ? 'checkpoint' : 'failed';
   }
   events('finished',{status,checkpoint,error});
-  return {status,runId,signoffId,checkpoint,error,result,eventPath,usagePath,actions,reusedModelSteps,agentDispatches:dispatches,
+  const attemptPath = path.join(stateDir,'attempt-'+id+'.json');
+  const report = {status,runId,signoffId,checkpoint,error,result,eventPath,usagePath,attemptPath,actions,reusedModelSteps,agentDispatches:dispatches,
     tierDispatches,unreportedDispatches,reportedModelResponses:responses.size, modelResponses:unreportedDispatches ? null : responses.size,
     usage:summarizeWorkflowUsage(observations)};
+  atomicWriteJson(attemptPath,{...report,workflowSha256:workflowDigest,releaseEligible:status === 'completed' && result?.releaseEligible === true,
+    evidence:evidenceTrail},{retryBusyRename:true});
+  return report;
 }
 
 async function main() {

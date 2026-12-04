@@ -22,8 +22,6 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-// Phase 1.6 裁决：logic-analyzer 回迁 core（唯一消费者是本 gate，消费内聚；
-// gate 家族整体 packs 化 + manifest 数据化分发留 Phase 2 host-concepts/manifest v3）。
 const logicAnalyzer = require('../hdl-lint/logic-analyzer.cjs');
 const { evaluateGuardBypass } = require('../lib/gate-bypass.cjs');
 const { toolInputOf } = require('../io/index.cjs');
@@ -141,18 +139,23 @@ function projectRoot(p) {
 function findTbForModule(fp) {
   // 从文件路径推断模块名和对应的 TB 路径
   const normalized = fp.replace(/\\/g, '/');
+  const dir = path.dirname(fp);
+  const base = path.basename(fp).replace(/\.(sv|v)$/i, '');
+  const genericDirs = new Set(['rtl', 'hdl', '00_hdl', 'src', 'timing', 'common', 'core']);
 
-  // engineering-assets CBB 包布局: <asset>/rtl/<file>.sv 的 TB 在 <asset>/tb/ 或同级
-  {
-    const dir = path.dirname(fp);
-    const base = path.basename(fp).replace(/\.(sv|v)$/i, '');
-    for (const c of [
-      path.join(dir, `tb_${base}.sv`), path.join(dir, `${base}_tb.sv`),
-      path.join(dir, '..', 'tb', `tb_${base}.sv`), path.join(dir, '..', 'tb', `${base}_tb.sv`),
-    ]) { if (fs.existsSync(c)) return c; }
+  // 1. 同级及相邻 tb/ / sim/ 布局（含 <pkg>/rtl/timing/<file>.sv → <pkg>/sim/tb_<file>.sv）
+  const relCandidates = [
+    path.join(dir, `tb_${base}.sv`), path.join(dir, `${base}_tb.sv`),
+    path.join(dir, '..', 'tb', `tb_${base}.sv`), path.join(dir, '..', 'tb', `${base}_tb.sv`),
+    path.join(dir, '..', 'sim', `tb_${base}.sv`), path.join(dir, '..', 'sim', `${base}_tb.sv`),
+    path.join(dir, '..', '..', 'tb', `tb_${base}.sv`), path.join(dir, '..', '..', 'tb', `${base}_tb.sv`),
+    path.join(dir, '..', '..', 'sim', `tb_${base}.sv`), path.join(dir, '..', '..', 'sim', `${base}_tb.sv`),
+  ];
+  for (const c of relCandidates) {
+    if (fs.existsSync(c)) return c;
   }
 
-  // 匹配 src 目录中的模块路径: .../01_src/00_hdl/<module>/<file>.sv
+  // 2. 标准工程目录: .../01_src/00_hdl/<module>/<file>.sv
   const srcMatch = normalized.match(/(?:^|\/)(?:01_src\/00_hdl|src\/hdl|rtl)\/([^/]+)\/([^/]+)\.(sv|v)$/i);
   if (!srcMatch) return null;
 
@@ -160,7 +163,6 @@ function findTbForModule(fp) {
   const fileName = srcMatch[2];  // 文件名(不含扩展名)
   const ext = srcMatch[3];       // sv 或 v
 
-  // 可能的 TB 路径模式
   const projRoot = projectRoot(fp);
   if (!projRoot) return null;
 
@@ -172,6 +174,14 @@ function findTbForModule(fp) {
     path.join(projRoot, 'sim', moduleDir, `tb_${fileName}.sv`),
     path.join(projRoot, 'testbench', moduleDir, `tb_${fileName}.sv`),
   ];
+  // 若位于具名子模块目录（如 01_src/00_hdl/channel_equalizer/ceq_zf.sv），允许子系统级 tb_<moduleDir>.sv 覆盖
+  if (!genericDirs.has(moduleDir.toLowerCase())) {
+    candidates.push(
+      path.join(projRoot, '02_sim', moduleDir, `tb_${moduleDir}.sv`),
+      path.join(projRoot, '02_sim', moduleDir, `${moduleDir}_tb.sv`),
+      path.join(projRoot, 'sim', moduleDir, `tb_${moduleDir}.sv`),
+    );
+  }
 
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -180,15 +190,9 @@ function findTbForModule(fp) {
 }
 
 function isNewModuleFile(fp) {
-  // 判断是否为新模块文件（目录中没有其他 .sv/.v 文件）
-  const dir = path.dirname(fp);
-  try {
-    const existing = fs.readdirSync(dir).filter(f => /\.(sv|v)$/i.test(f));
-    // 如果目录中只有当前文件（或没有文件），并且没有 TB，视为新模块
-    const currentFile = path.basename(fp);
-    const others = existing.filter(f => f !== currentFile);
-    return others.length === 0;
-  } catch { return true; }
+  // 仅在新建磁盘上尚不存在的 RTL 模块文件时强制 Testbench-First；
+  // 不再因同目录已有其他 .sv 文件而静默豁免后续新建模块。
+  return !fs.existsSync(fp);
 }
 
 // 端口命名判据 —— 依据 docs/rules/01-hdl.md §命名规范:
@@ -356,6 +360,21 @@ function postEditContent(payload, filePath, runtime = {}) {
 
 // ── 主逻辑 ───────────────────────────────────────────────────────────────────
 
+function postEditDiagnostics(file, cwd) {
+  const edited = path.resolve(file);
+  const diagnostics = new Map();
+  for (const {primary,problem,report} of logicAnalyzer.screenProjectFile(edited,cwd,isSourcePath(edited))) {
+    const prefix = path.relative(primary,edited)==='' ? '' : path.relative(cwd || process.cwd(),primary)+': ';
+    const add = (code,detail) => {
+      const message = prefix+detail;
+      diagnostics.set(message,{code,message,filePath:edited});
+    };
+    if (problem || report.error) add('unverified',problem || report.error);
+    for (const item of report.violations ?? []) add(item.type,item.detail || item.type);
+  }
+  return [...diagnostics.values()];
+}
+
 function evaluate(payload, runtime = {}) {
   const source = GATE_ID;
   if (evaluateGuardBypass({ gateId: GATE_ID, payload, context: runtime.context }).allowed) {
@@ -365,7 +384,8 @@ function evaluate(payload, runtime = {}) {
   const toolName = String(payload?.tool?.name || payload?.tool_name || payload?.name || '').toLowerCase();
   const input = toolInputOf(payload);
   const filePath = String(runtime.filePath || input.file_path || input.filePath || '').trim();
-  if (!HDL_WRITE_TOOLS.has(toolName) || !filePath || !/\.(sv|v)$/i.test(filePath)) {
+  const extension = eventName==='PostToolUse' ? /\.(?:svh?|vh?)$/i : /\.(sv|v)$/i;
+  if (!HDL_WRITE_TOOLS.has(toolName) || !filePath || !extension.test(filePath)) {
     return { source, decision: 'allow', diagnostics: [] };
   }
   const fp = toNativePath(filePath) || filePath;
@@ -401,13 +421,8 @@ function evaluate(payload, runtime = {}) {
     };
   }
 
-  if (eventName === 'PostToolUse' && isSourcePath(filePath)) {
-    const report = logicAnalyzer.analyzeFile(fp);
-    const diagnostics = (report?.violations || []).map((item) => ({
-      code: item.type || 'logic-analysis',
-      message: item.detail || String(item),
-      filePath,
-    }));
+  if (eventName === 'PostToolUse') {
+    const diagnostics = postEditDiagnostics(path.resolve(payload.cwd || process.cwd(),fp),payload.cwd);
     return {
       source,
       decision: diagnostics.length > 0 ? 'warn' : 'allow',
@@ -492,21 +507,11 @@ async function main() {
   // ── PostToolUse(Write): 自动修复 + 后检查（非阻断，仅警告）───────────────
   // PreToolUse 已做硬拦截，此处仅自动修复命名 + 输出分析报告
   if ((!eventName || eventName === 'PostToolUse') && HDL_WRITE_TOOLS.has(toolName) && filePath) {
-    const isHdl = /\.(sv|v)$/i.test(filePath);
+    const isHdl = /\.(svh?|vh?)$/i.test(filePath);
     if (!isHdl) process.exit(0);
 
-    const isSrcPath = isSourcePath(filePath);
-
-    // [已移除] 命名自动修复: Hook 不改写用户源码, 见 autoFixNaming 处的说明。
-
-    // 逻辑分析报告 — 仅 01_src/ 路径，不阻断
-    if (isSrcPath) {
-      const r = logicAnalyzer.analyzeFile(fp);
-      if (r && r.violations && r.violations.length > 0) {
-        for (const v of r.violations) {
-          console.error(`[HDL-Gate] 逻辑分析: ${v.type} — ${v.detail}`);
-        }
-      }
+    for (const diagnostic of postEditDiagnostics(path.resolve(payload.cwd || process.cwd(),fp),payload.cwd)) {
+      console.error('[HDL-Gate] '+diagnostic.message);
     }
   }
 

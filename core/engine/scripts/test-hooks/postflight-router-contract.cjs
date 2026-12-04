@@ -75,7 +75,21 @@ function dependencies(calls, overrides = {}) {
 
 async function assertPreciseRouting(router) {
   let calls = [];
-  let result = await router.route(payload('PostToolUse', 'Edit'), dependencies(calls));
+  const file = path.join(gateFixture, 'rtl', 'example.sv');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const edit = () => router.route(payload('PostToolUse', 'Edit', {
+    cwd: gateFixture, tool_input: { file_path: file },
+  }), dependencies(calls));
+  let result = await edit();
+  assert.equal(result.decision, 'warn');
+  assert.match(result.additionalContext, /无法读取文件/);
+  fs.writeFileSync(file, 'module example(input [127:0] a,b, output [255:0] y); assign y=a*b; endmodule\n');
+  result = await edit();
+  assert.equal(result.decision, 'warn');
+  assert.match(result.additionalContext, /128/);
+  calls = [];
+  fs.writeFileSync(file, 'module example(input a, output y); assign y=a; endmodule\n');
+  result = await edit();
   assert.deepEqual(calls, [
     'verification:PostToolUse:Edit',
     'risk:PostToolUse:Edit',
@@ -594,7 +608,10 @@ async function main() {
   process.stdout.write('POSTFLIGHT_ROUTER_RESULT: PASS\n');
 }
 
+// Exercise the empty-ledger hot path independently of the developer's pending edits.
+const gateFixture = fs.mkdtempSync(path.join(os.tmpdir(), 'postflight-gate-'));
+process.env.HARNESS_VERIFY_GATE_STATE_FILE = path.join(gateFixture, 'verify-gate.json');
 main().catch((error) => {
   process.stderr.write(`${error.stack || error.message}\n`);
   process.exitCode = 1;
-});
+}).finally(() => fs.rmSync(gateFixture, { recursive: true, force: true }));
