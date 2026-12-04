@@ -125,9 +125,9 @@ node core/engine/scripts/hdl-physical-preflight.cjs --reports 04_prj/rpt --stage
 
 带 `set_bus_skew` 的工程可将所有待签收的约束写入项目内的 JSON 数组，如 `[{"endpoint":"u_fifo/r_w_gray_r_reg","endpoints":4,"requirement_ns":3.125}]`。每个端点名称对应布线报告中唯一一组端点和参考引脚的层次名或寄存器名前缀。原生 Tcl 使用 `-bus-skew-contract`，生成 Host 和独立报告预检使用 `--bus-skew-contract`，工作流参数使用 `busSkewContract`。布线完成及从布线 DCP 续跑时均从当前设计生成 `route_bus_skew.rpt`。签收结果含每组最差裕量、清单与报告的 SHA-256，保存于 `flow_summary.json` 的 `route_preflight.metrics.busSkew`。清单中声明了约束时，空报告、端点数量不符、时限不符或负裕量均阻断该作业。
 
-资源阈值取当前项目签收值。BRAM 使用 36K 等效数（RAMB36 加一半 RAMB18）。比较两版时给上条命令增加 `--previous-reports <基线目录> --retry-family "<基线返回的完整 family>"`。保持同一顶层、器件、时序约束和阶段。目标路径族仍在样本内且 WNS、TNS、失败端点数均无改善时停止沿用原策略，将起终点和逻辑/布线耗时交给下一次结构修改；未进入报告的样本不能证明整族消失。
+资源阈值取当前项目签收值。BRAM 使用 36K 等效数（RAMB36 加一半 RAMB18）。独立预检时加 `--require-setup-inventory` 可要求负时序报告附完整归因。比较两版时加 `--previous-reports <基线目录> --retry-family "<路径族或 module:模块名>"`，保持同一顶层、器件、时序约束和阶段。两版都要有完整证据。只比较目标族的最差 slack、负 slack 总和与失败端点数。目标族至少一项改善才允许继续。原生摘要确认零违例时可认定该族已消失。
 
-工作流宿主自动在同一私有状态目录中跨 run ID 和 attempt 核对布线结果。同一工程、顶层、器件、board/OOC、RTL 与 XDC 内容下，两次原生布线报告的最差 setup 路径族、时钟周期相同，且 WNS、TNS、失败端点数均无改善，第三次提交会返回所用两个 job ID 和阻塞原因。重复查询原 job 可直接取回结果。缺少可核实的布线或时钟报告会中断连续比较。
+工作流宿主自动在同一私有状态目录中跨 run ID 和 attempt 核对布线结果。同一工程、顶层、器件、board/OOC、RTL、XDC、工具与时钟下，第三次提交前会重读两次布线的私有报告，追踪第一版最差 setup 路径族。即使第二版的最差路径换了，也要从完整清单确认改善。无改善或缺少完整归因时会返回两个 job ID 和阻塞原因。旧报告可在对应 DCP 上重采。重复查询原 job 可直接取回结果。缺少可核实的布线或时钟报告会中断连续比较。
 
 直接调用 Tcl 时可传入 `-retry-baseline <原布线报告目录> -retry-candidate <上次尝试的布线报告目录> -retry-family "<family>"`，在打开 DCP 和执行新阶段前检查指定的路径族。
 
@@ -166,4 +166,9 @@ Vivado 2023.1.1 (win64)，Artix-7 `xc7a100tcsg324-2`，含 BRAM 推断的测试�
 |:-----|:-----|
 | `-from rtlcheck -to synth` | exit 0，`RESULT: PASS`，BRAM 推断成功（`bram=1`），WNS 2.890ns |
 | `-from opt -to route`（读 `post_synth.dcp` 续跑） | exit 0，三阶段全跑，route 后 WNS 2.800ns / WHS 0.081ns / 功耗 0.111W |
-综合时序报告给出有效的 setup 违例端点数时，同时输出 `rpt/synth_setup_families.tsv`。该表按终点最近保留的 HDL 模块归组，列出端点数、最差 slack、该路径的逻辑与布线延迟占比，以及起终点；无违例时只有表头。展平后的网表可能只保留顶层名。先核对端点覆盖，再决定修改数据通路、控制扇出或约束。
+综合、布局、布线和 DCP 续跑预检会在各自报告目录生成三份证据。归因范围是每个失败 setup 端点的最差路径，按路径组和终点去重。它只能定位终点所属模块，跨模块路径仍要沿起终点检查。
+
+- `<stage>_setup_endpoints.tsv` 逐项记录路径组、起终点、slack、模块和归因依据。优先用保留层级的原始模块名，真实顶层输出端口由端口对象确认。层级丢失或直接位于顶层时，用原语的源码文件和行号唯一匹配 Verilog/SystemVerilog 模块。缺少来源、同一行跨模块或源码含条件编译、宏展开、包含文件等无法直接判定的情况，源码回退标为 `unresolved`。可保留层级后重新生成证据。
+- 封存和读取时均复核 `source` 行号是否唯一落在声明的模块内。该检查依赖 Vivado 提供原语位置，无法从表中还原综合时的宏配置或源码版本。请保留生成网表时的源文件及路径。
+- `<stage>_setup_families.tsv` 按模块列出端点数、最差 slack、对应起终点及逻辑与布线延迟占比。分量和与总延迟相差不超过 1 ps 时，按分量和计算占比。两项均须在 0 到 100 之间，合计与 100 的偏差最多为 0.001 个百分点。缺失或不一致的分解记为 `partial`。无违例时两表只有表头。
+- `<stage>_setup_coverage.json` 绑定原生时序报告、两张表和用于归因的源文件哈希。`flow_summary.json` 中 `setup_expected`、`setup_enumerated`、`setup_attributed` 分别是原生失败数、枚举数与成功归因数。漏采、未识别或缺失延迟分解记为 `partial` 并阻断完整签收。重复、损坏或过期证据也拒绝。无可解析时序的资源综合标为 `unverified`。归因 `complete` 本身不代表时序通过。

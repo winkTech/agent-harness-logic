@@ -21,17 +21,29 @@ function devicePackage(part) {
   return part.toLowerCase().replace(/^xc/, '').replace(/-\d[^-]*(?:-.*)?$/, '').replaceAll('-', '');
 }
 
+function clean(pin) {
+  return pin.replace(/\[\d+\]/g, '[]').replace(/<\d+>/g, '<>');
+}
+
 function readTiming(text, pathType = 'Setup') {
   const row = /^\s*WNS\(ns\)[^\n]*WHS\(ns\)[^\n]*\n[^\n]*\n\s*([^\r\n]+)/m.exec(text);
-  const values = row?.[1].trim().split(/\s+/).slice(0, 8).map(Number);
+  const cells = row?.[1].trim().split(/\s+/) ?? [];
+  const values = cells.slice(0, 8).map(Number);
   if (!values || values.length !== 8 || !values.every(Number.isFinite)) throw Error('missing design-wide setup/hold table');
+  let pulseWidth;
+  if (/WPWS\(ns\)/.test(row[0])) {
+    const [wpws,tpws,failing,total] = cells.slice(8,12).map(Number);
+    if (!Number.isSafeInteger(total) || total<0 || !Number.isSafeInteger(failing) || failing<0 || failing>total ||
+        (total>0 && (!Number.isFinite(wpws) || !Number.isFinite(tpws)))) throw Error('incomplete native pulse-width table');
+    pulseWidth={wpws,tpws,failing,total};
+  }
+  const nativeFailure=/^\s*Timing constraints are not met\./mi.test(text);
   const paths = [];
   for (const block of text.split(/^Slack\s*\(/m).slice(1)) {
     const get = key => block.match(new RegExp(`^\\s*${key}:\\s*(\\S+)`, 'm'))?.[1];
     if (get('Path Type') !== pathType) continue;
     const ns = key => Number.parseFloat(get(key));
     const source = get('Source'), destination = get('Destination');
-    const clean = pin => pin?.replace(/\[\d+\]/g, '[]').replace(/<\d+>/g, '<>');
     if (source && destination) paths.push({source, destination, family: `${clean(source)} -> ${clean(destination)}`,
       slack: Number.parseFloat(block.split(':')[1]), requirement: ns('Requirement'), dataDelay: ns('Data Path Delay'),
       logicDelay: Number(block.match(/Data Path Delay:[^\n]+?\(logic ([\d.]+)ns/)?.[1]), levels: Number(get('Logic Levels'))});
@@ -42,7 +54,7 @@ function readTiming(text, pathType = 'Setup') {
   const clocks = Object.fromEntries([...text.matchAll(/^(\S+)\s+\{[\d. +\-]+\}\s+([\d.]+)\s+[\d.]+\s*$/gm)].map(m => [m[1], Number(m[2])]).sort(([a], [b]) => a.localeCompare(b)));
   return {wns: values[0], tns: values[1], failingSetup: values[2], setupTotal: values[3],
     whs: values[4], ths: values[5], failingHold: values[6], holdTotal: values[7], clocks,
-    checks, criticalPath: paths[0] ?? null, families: [...new Set(paths.filter(p => p.slack < 0).map(p => p.family))]};
+    checks, pulseWidth, nativeFailure, criticalPath: paths[0] ?? null, families: [...new Set(paths.filter(p => p.slack < 0).map(p => p.family))]};
 }
 
 function publishSynthTiming(report, checkpoint, output) {
@@ -59,7 +71,7 @@ function publishSynthTiming(report, checkpoint, output) {
     const data = readTiming(text);
     Object.assign(timing,{wns:data.wns, tns:data.tns, failing_setup_endpoints:data.failingSetup, whs:data.whs,
       ths:data.ths, failing_hold_endpoints:data.failingHold});
-    if (data.failingSetup || data.failingHold || data.wns < 0 || data.whs < 0 || /^Timing constraints are not met\./m.test(text)) {
+    if (data.failingSetup || data.failingHold || data.wns < 0 || data.whs < 0 || data.nativeFailure || failedPulseWidth(data.pulseWidth)) {
       timing.timing_met = false;
     } else if (data.setupTotal > 0 && data.holdTotal > 0 && Object.keys(data.clocks).length &&
                /^All user specified timing constraints are met\./m.test(text)) {
@@ -83,6 +95,10 @@ function fullyRouted(text) {
   return counts[0] > 0 && counts[0] === counts[1] && counts[2] === 0;
 }
 
+function failedPulseWidth(pulse) {
+  return pulse && (pulse.failing>0 || pulse.wpws<0 || pulse.tpws<0);
+}
+
 // A route need not pass signoff to supply genuine evidence for a retry.
 function readRouteObservation(timing, status, {top, part}) {
   const device = field(timing, 'Device');
@@ -97,20 +113,48 @@ function readRouteObservation(timing, status, {top, part}) {
   return {wns, tns, whs, failingSetup, clocks, family:criticalPath.family, version, tool};
 }
 
-function readUtilization(text) {
-  const rows = text.split(/\r?\n/).filter(line => line.startsWith('|')).map(line => line.split('|').slice(1, -1).map(x => x.trim()));
+// Vivado includes descendants in a hierarchy row. Keep row identities along
+// the path so repeated local names in unrelated branches cannot alias. A flat
+// copy can still support one measurement, but cannot prove two rows disjoint.
+function utilizationLineage(lines, root, selected) {
+  const path=[root];
+  const indent=i=>lines[i].match(/^\|( *)[^\s|]/)?.[1].length;
+  const base=indent(root);
+  let step;
+  for (let i=root+1;i<=selected;i++) {
+    const offset=indent(i)-base;
+    step??=offset;
+    const depth=offset/step;
+    if (!(step>0) || !Number.isInteger(depth) || depth<1 || depth>path.length) return null;
+    path.length=depth;
+    path.push(i);
+  }
+  return path;
+}
+
+function readUtilizationSelection(text, instance, expectedTop) {
+  const lines = text.split(/\r?\n/).filter(line => line.startsWith('|'));
+  const rows = lines.map(line => line.split('|').slice(1, -1).map(x => x.trim()));
   const index = rows.findIndex(cells => cells.includes('Instance') && cells.includes('Total LUTs'));
   if (index < 0 || rows[index + 1]?.[1] !== '(top)') throw Error('missing hierarchical utilization top row');
+  const top=rows[index+1];
+  if(expectedTop && top[0]!==expectedTop) throw Error('wrong utilization hierarchy root');
+  const matches=instance===undefined ? [top] : rows.slice(index+1).filter(row=>row[0]===instance);
+  if(matches.length!==1) throw Error('missing or ambiguous utilization instance '+instance);
   const get = name => {
     const i = rows[index].indexOf(name);
-    const value = rows[index + 1][i];
+    const value = matches[0][i];
     return /^\d+$/.test(value) ? Number(value) : null;
   };
   const r36 = get('RAMB36'), r18 = get('RAMB18');
   const resources = {LUT: get('Total LUTs'), DSP: get('DSP Blocks'), BRAM: r36 === null || r18 === null ? null : r36 + r18 / 2,
     URAM: rows[index].includes('URAM') ? get('URAM') : 0, FF: get('FFs'), SRL: get('SRLs'), RAMB36: r36, RAMB18: r18};
   if (Object.values(resources).some(v => v === null)) throw Error('incomplete native utilization columns');
-  return resources;
+  return {amounts:resources,lineage:utilizationLineage(lines,index+1,rows.indexOf(matches[0]))};
+}
+
+function readUtilization(text, instance, expectedTop) {
+  return readUtilizationSelection(text,instance,expectedTop).amounts;
 }
 
 function readCdc(text) {
@@ -179,10 +223,144 @@ function readBusSkew(reportBytes, contractFile) {
   return metrics;
 }
 
+// Independently check the line ownership claimed by timing_families.tcl before
+// sealing or replaying a TSV. Index once per file, including ambiguous boundaries.
+function setupSourceOwners(text) {
+  const tokens = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\[\s\S]|[^"\\])*"|\\\S+|`\w*|\bmodule\b(?:\s+(?:(?:automatic|static)\s+)?([A-Za-z_][A-Za-z_0-9$]*))?|\bendmodule\b/g;
+  const owners = [];
+  let line=1, cursor=0, first, name;
+  for (const match of text.matchAll(tokens)) {
+    const token=match[0];
+    if (token.startsWith('`') && !/^`(?:timescale|default_nettype|resetall|celldefine|endcelldefine)$/.test(token)) return [];
+    if (!token.startsWith('module') && token!=='endmodule') continue;
+    while (cursor<match.index) if (text[cursor++]==='\n') line++;
+    if (token==='endmodule') {
+      if (!name) return [];
+      for (let n=first;n<=line;n++) owners[n]=owners[n]===undefined ? name : null;
+      name=undefined;
+    } else {
+      if (name || !match[1] || ['automatic','static'].includes(match[1])) return [];
+      first=line;
+      name=match[1];
+    }
+  }
+  return name ? [] : owners;
+}
+
+// Never infer that a failure disappeared from the sampled paths in report_timing_summary.
+// Bind the full endpoint export and its per-module reduction to the native design-wide count.
+function setupInventory(dir, stage, {seal = false, retryFamily, stageSummary} = {}) {
+  if (!Object.hasOwn(stateByStage, stage)) throw Error('unknown setup stage');
+  const file = suffix => path.join(dir,stage+'_'+suffix);
+  const receipt = file('setup_coverage.json');
+  const hashes = {};
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  function read(suffix) {
+    const bytes = fs.readFileSync(file(suffix));
+    hashes[suffix] = digest(bytes);
+    return bytes.toString('utf8').replace(/^\uFEFF/,'');
+  }
+  const text = read('timing_summary.rpt');
+  const design = field(text,'Design');
+  const {wns,tns,failingSetup:expected,setupTotal} = readTiming(text);
+  if (!design || !stateByStage[stage].test(field(text,'Design State')) ||
+      !Number.isSafeInteger(expected) || expected < 0 || !Number.isSafeInteger(setupTotal) || setupTotal < expected ||
+      (!expected && (wns < 0 || tns < 0)) || (expected && (wns > 0 || tns > 0))) throw Error('invalid native setup inventory');
+  const target = {count:0,worst:null,tns:0};
+  const detail = 'setup_endpoints.tsv', summary = 'setup_families.tsv';
+  if (!seal && ![receipt,file(detail),file(summary)].some(f=>fs.existsSync(f))) {
+    if (stageSummary?.attribution_status!==undefined) throw Error('missing declared setup inventory');
+    return {status:expected ? 'missing' : 'complete',expected,enumerated:0,attributed:0,target,modules:[]};
+  }
+  function rows(suffix, columns, visit) {
+    const lines = read(suffix).replace(/\r?\n$/,'').split(/\r?\n/);
+    if (lines.shift() !== columns.split(' ').join('\t')) throw Error('wrong header in '+suffix);
+    const width = columns.split(' ').length;
+    for (const line of lines) {
+      const fields = line.split('\t');
+      if (fields.length !== width || fields.some(x=>!x.trim())) throw Error('invalid row in '+suffix);
+      visit(...fields);
+    }
+  }
+  const seen = new Set(), groups = new Map(), sources = new Map();
+  const owners = new Map();
+  let attributed = 0, worst = Infinity, sum = 0, missingDelay = 0;
+  rows(detail,'group source destination slack_ns module origin file line',(group,src,dst,value,name,origin,source,line)=>{
+    const key = group+'\t'+dst, slack = Number(value);
+    if (seen.has(key) || !Number.isFinite(slack) || slack >= 0 ||
+        !['original','source','port','unresolved'].includes(origin) ||
+        (/^unknown(?:\(|$)/i.test(name) !== (origin==='unresolved')) || (origin==='port' && name!==design))
+      throw Error('invalid or duplicate setup endpoint '+key);
+    if (origin==='source') {
+      if (!path.isAbsolute(source) || !/^[1-9]\d*$/.test(line)) throw Error('missing source provenance for '+dst);
+      if (!sources.has(source)) {
+        const bytes=fs.readFileSync(source);
+        sources.set(source,digest(bytes));
+        owners.set(source,setupSourceOwners(bytes.toString('utf8').replace(/\r\n?/g,'\n')));
+      }
+      if (owners.get(source)[line]!==name) throw Error('inconsistent source provenance for '+dst);
+    } else if (source!=='-' || line!=='0') throw Error('unexpected source provenance for '+dst);
+    seen.add(key);
+    if (origin!=='unresolved') attributed++;
+    worst = Math.min(worst,slack);
+    sum += slack;
+    const row = groups.get(name) || {count:0,worst:Infinity,origin};
+    row.count++;
+    if (row.origin!==origin) row.origin='mixed';
+    if (slack < row.worst) Object.assign(row,{worst:slack,src,dst});
+    groups.set(name,row);
+    if (retryFamily && (retryFamily==='module:'+name || retryFamily===clean(src)+' -> '+clean(dst))) {
+      target.count++;
+      target.worst = Math.min(target.worst ?? Infinity,slack);
+      target.tns += slack;
+    }
+  });
+  // Individual Vivado slacks and the native sum are rounded independently to picoseconds.
+  if (seen.size>expected || (expected && seen.size===expected &&
+      (Math.abs(wns-worst)>0.001 || Math.abs(tns-sum)>0.001*(expected+1))))
+    throw Error('setup endpoint count, WNS or TNS mismatch ('+seen.size+'/'+expected+')');
+  const modules = [...groups.keys()].map(name=>'module:'+name);
+  rows(summary,'module endpoints worst_setup_ns logic_percent route_percent source destination origin',
+    (name,count,slack,logic,route,src,dst,origin)=>{
+      const row = groups.get(name);
+      if (!row || String(row.count)!==count || row.worst!==Number(slack) || row.src!==src || row.dst!==dst || row.origin!==origin)
+        throw Error('inconsistent setup family '+name);
+      // The exporter rounds the two percentages independently to three decimals.
+      if ([logic,route].some(v=>!/^\d+(?:\.\d+)?$/.test(v) || Number(v)>100) ||
+          Math.abs(Number(logic)+Number(route)-100)>0.001000001) missingDelay++;
+      groups.delete(name);
+    });
+  if (groups.size) throw Error('missing setup family rows');
+  const coverage = {status:attributed===expected && !missingDelay ? 'complete':'partial',
+    stage,design,expected,enumerated:seen.size,attributed,missingDelay,hashes,sources:Object.fromEntries(sources)};
+  if (stageSummary?.attribution_status!==undefined &&
+      (stageSummary.attribution_status!==coverage.status || stageSummary.setup_expected!==expected ||
+       stageSummary.setup_enumerated!==seen.size || stageSummary.setup_attributed!==attributed))
+    throw Error('flow summary differs from native setup attribution');
+  if (seal) {
+    const tmp = receipt+'.'+process.pid+'.tmp';
+    fs.writeFileSync(tmp,JSON.stringify(coverage,null,2)+'\n');
+    fs.renameSync(tmp,receipt);
+  } else if (!require('node:util').isDeepStrictEqual(JSON.parse(fs.readFileSync(receipt,'utf8')),coverage)) {
+    throw Error('stale setup coverage receipt');
+  }
+  return {...coverage,target,modules};
+}
+
+function retryBlocker(first,next) {
+  if ([first,next].some(r=>r?.status!=='complete'))
+    return 'cannot verify whether the retry improved: complete setup attribution required for both runs';
+  const a=first.target,b=next.target;
+  if (!a.count) return 'missing retry family in baseline';
+  if (!(b.count<a.count || b.worst>a.worst || b.tns>a.tns+1e-6))
+    return 'retry did not improve target worst slack, summed negative slack or failing endpoint count; change hypothesis before another implementation';
+}
+
 function checkPhysicalReports(reportsDir, options = {}) {
   const {stage = 'synth', scope, limits = {}} = options;
   const failures = [], metrics = {};
   let design, device, criticalPath = null, families = [];
+  let attribution = {status:'invalid'};
   const report = (suffix, header = true, raw = false) => {
     const name = `${stage}_${suffix}.rpt`;
     const bytes = fs.readFileSync(path.join(reportsDir, name));
@@ -209,6 +387,8 @@ function checkPhysicalReports(reportsDir, options = {}) {
     const parsed = readTiming(report('timing_summary'));
     ({criticalPath, families} = parsed);
     const {checks} = parsed;
+    if(failedPulseWidth(parsed.pulseWidth)) failures.push('native pulse-width violation: WPWS='+parsed.pulseWidth.wpws);
+    if(stage==='route' && parsed.nativeFailure) failures.push('native timing constraints are not met');
     Object.assign(metrics, {wns: parsed.wns, tns: parsed.tns, whs: parsed.whs, failingSetup: parsed.failingSetup, failingHold: parsed.failingHold, clocks:parsed.clocks, checks});
     for (const key of ['no_clock', 'unconstrained_internal_endpoints', ...(scope === 'board' ? ['no_input_delay', 'no_output_delay'] : [])]) {
       if (checks[key] !== 0) failures.push(`check_timing ${key}=${checks[key] ?? 'missing'}`);
@@ -221,6 +401,12 @@ function checkPhysicalReports(reportsDir, options = {}) {
       if (!criticalPath || !Number.isFinite(criticalPath.requirement) || !Number.isFinite(criticalPath.logicDelay)) failures.push('missing critical setup path budget and logic delay');
       else if (criticalPath.slack < -criticalPath.requirement && criticalPath.logicDelay > criticalPath.requirement) failures.push(`logic delay ${criticalPath.logicDelay} ns exceeds ${criticalPath.requirement} ns budget with over one period of negative slack; review RTL pipeline`);
     }
+  });
+  attempt(() => {
+    attribution = setupInventory(reportsDir,stage,options);
+    if (attribution.status==='complete') families.push(...attribution.modules);
+    else if (attribution.status==='partial' || options.requireSetupInventory)
+      failures.push('setup attribution '+attribution.status+' ('+attribution.attributed+'/'+attribution.expected+')');
   });
   attempt(() => {
     const drc = report('drc');
@@ -244,7 +430,8 @@ function checkPhysicalReports(reportsDir, options = {}) {
   });
   if (stage === 'route') attempt(() => {
     const status = report('status', false);
-    if (!fullyRouted(status)) failures.push('route status incomplete or contains routing errors');
+    metrics.fullyRouted = fullyRouted(status);
+    if (!metrics.fullyRouted) failures.push('route status incomplete or contains routing errors');
   });
   if (stage === 'route' && options.busSkewContract) attempt(() => {
     metrics.busSkew = readBusSkew(report('bus_skew', true, true), options.busSkewContract);
@@ -253,7 +440,7 @@ function checkPhysicalReports(reportsDir, options = {}) {
     metrics.cdc = readCdc(report('cdc'));
     if (metrics.cdc.critical) failures.push(`CDC critical=${metrics.cdc.critical}`);
   });
-  return {pass: failures.length === 0, stage, scope, design, device, failures, metrics, criticalPath, families};
+  return {pass: failures.length === 0, stage, scope, design, device, failures, metrics, criticalPath, families, attribution};
 }
 
 function main(argv, retryOnly = false) {
@@ -262,6 +449,7 @@ function main(argv, retryOnly = false) {
   for (let i = 0; i < argv.length;) {
     const key = argv[i++];
     if (key === '--require-cdc') { options.requireCdc = true; continue; }
+    if (key === '--require-setup-inventory') { options.requireSetupInventory = true; continue; }
     const value = argv[i++];
     if (value === undefined || value.startsWith('--')) throw Error(`missing value for ${key}`);
     if (key === '--reports') reports = value;
@@ -279,6 +467,7 @@ function main(argv, retryOnly = false) {
     else throw Error(`unknown option ${key}`);
   }
   if (!reports || !options.scope) throw Error('expected --reports DIR --scope board|ooc');
+  options.retryFamily = family;
   const result = checkPhysicalReports(reports, options);
   if (retryOnly || previous || family) {
     if (!previous || !family) throw Error('compare retries with --previous-reports DIR and --retry-family FAMILY');
@@ -286,8 +475,10 @@ function main(argv, retryOnly = false) {
     let reason;
     if (!Number.isFinite(result.metrics.wns) || !Number.isFinite(baseline.metrics.wns) || !Object.keys(baseline.metrics.clocks ?? {}).length ||
         JSON.stringify(baseline.metrics.clocks) !== JSON.stringify(result.metrics.clocks) || baseline.device !== result.device ||
-        baseline.design !== result.design || !baseline.families.includes(family)) reason = 'missing retry family or mismatched baseline clock, design or device';
-    else if (result.families.includes(family) && !(result.metrics.wns > baseline.metrics.wns || result.metrics.tns > baseline.metrics.tns || result.metrics.failingSetup < baseline.metrics.failingSetup)) reason = 'retry did not improve WNS, TNS or failing endpoints; change hypothesis before another implementation';
+        baseline.design !== result.design) reason = 'mismatched baseline clock, design or device';
+    else if (options.stage==='route' && (!baseline.metrics.fullyRouted || !result.metrics.fullyRouted))
+      reason='retry requires two fully routed observations';
+    else reason=retryBlocker(baseline.attribution,result.attribution);
     if (retryOnly) return {pass: !reason, stage: options.stage ?? 'synth', family, failures:reason ? [reason] : []};
     if (reason) result.failures.push(reason);
     result.pass = result.failures.length === 0;
@@ -295,11 +486,16 @@ function main(argv, retryOnly = false) {
   return result;
 }
 
-module.exports = {checkPhysicalReports, readRouteObservation, fullyRouted, readTiming, field, devicePackage};
+module.exports = {checkPhysicalReports, readRouteObservation, setupInventory, retryBlocker, fullyRouted, readTiming, failedPulseWidth, readUtilization, readUtilizationSelection, field, devicePackage};
 if (require.main === module) {
   try {
     const argv = process.argv.slice(2);
-    if (argv.length === 4 && argv[0] === '--tcl-synth-timing') {
+    if (argv.length === 3 && argv[0] === '--seal-setup') {
+      const c=setupInventory(argv[1],argv[2],{seal:true});
+      console.log('attribution_status',c.status,'setup_expected',c.expected,'setup_enumerated',c.enumerated,'setup_attributed',c.attributed);
+    } else if (argv.length===2 && argv[0]==='--tcl-setup-count') {
+      console.log(readTiming(fs.readFileSync(argv[1],'utf8')).failingSetup);
+    } else if (argv.length === 4 && argv[0] === '--tcl-synth-timing') {
       const timing = publishSynthTiming(...argv.slice(1));
       console.log(Object.entries(timing).map(([key,value]) => key + ' ' + String(value)).join(' '));
     } else if (argv.length === 2 && ['--tcl-resources','--tcl-cdc'].includes(argv[0])) {

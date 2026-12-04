@@ -736,6 +736,28 @@ test('system signoff stops actual DAG dispatch at the first failed boundary', as
   }
 });
 
+test('a revised workload or evidence lost during review stops the next expensive dispatch', async () => {
+  const args={modules:['demo'],systemSignoff:true,confirmAllCheckpoints:true};
+  for (const late of [false,true]) {
+    const stub=hdlDeepStubAgent();
+    const digest='a'.repeat(64);
+    let regressions=0;
+    const run=await runWorkflow('hdl-coding-dag-workflow',args,{agent:(prompt,options)=>{
+      if (!options.label.startsWith('system-')) return stub(prompt,options);
+      const stage=options.label.slice(7);
+      if (stage==='regression') regressions++;
+      const loadScopeSha256=!late && stage==='design' ? 'b'.repeat(64) : digest;
+      const ok=!(late && stage==='regression' && regressions>1);
+      const system={ok,stage,scopeSha256:digest,loadScopeSha256,registrySha256:digest,evidenceSha256:digest,cases:['burst']};
+      return {executed:true,ok,failures:ok ? [] : ['measurement lost'],gateJson:JSON.stringify({gate:'hdl-evidence-gate',ok,system})};
+    }});
+    const reason=late ? 'measurement lost' : 'Workload changed';
+    assert(!run.ok && run.error.message.includes(reason),reason+' must stop the DAG, got '+run.error?.message);
+    const forbidden=late ? 'p6b-vivado-check' : 'p2-fixed-point';
+    assert(!run.calls.some(call=>call.opts.label===forbidden),'unexpected dispatch '+forbidden);
+  }
+});
+
 test('product release requires signed P4 and a native route for the reviewed board', async () => {
   const digest = 'a'.repeat(64), target = {scope:'board',top:'board',part:'fixture',strictReceipt:'strict.json'};
   for (const [mode,reason] of [['fallback','native evidence'],['no-policy','releaseTarget'],['no-design-signature','systemScopeSha256'],
@@ -778,6 +800,7 @@ test('product release requires signed P4 and a native route for the reviewed boa
 if (process.env.HDL_WIFI_AUDIT) test('P5 rejects the archived silent B4 assertion on the real evidence path before dispatch', async () => {
   const project = path.join(process.env.HDL_WIFI_AUDIT,'project');
   const root = fs.mkdtempSync(path.join(os.tmpdir(),'workflow-b4-replay-'));
+  const scheduleHost = require('./fixtures/hdl-schedule-proof.cjs').scheduleFixture();
   try {
     const write = (name, data) => {
       const file = path.join(root,name);
@@ -801,14 +824,23 @@ if (process.env.HDL_WIFI_AUDIT) test('P5 rejects the archived silent B4 assertio
     write('b4-xsim.log',rawLog);
     const frames=[...rawLog.toString('utf8').matchAll(/^B4_FRAME seq=(\d+) .*?\blatency=(\d+)/gm)];
     assert(frames.map(m=>m[1]).join(',')==='0,1,2,3','incomplete B4 frame records');
-    design.scheduleContract={inputs:[tb,rtl,'scope.txt','b4-xsim.log'],cases:{B4:'onTime'}};
+    // Frozen replay of the archived B4 timeline, including its initial reset offset.
+    const arrivalCycles=[46890,149834,257386,370698];
+    const starts=[...rawLog.toString('utf8').matchAll(/^B4_START frame=(\d+) cycle=(\d+)/gm)];
+    assert(starts.map(m=>m[1]).join(',')==='0,1,2,3','incomplete B4 start records');
+    design.scheduleContract={inputs:[tb,rtl,'scope.txt','b4-xsim.log'],cases:{B4:{expect:'onTime',frames:4,arrivalCycles}}};
     design.scheduleReceipt='b4-deadline.json';
     const inputs=Object.fromEntries(design.scheduleContract.inputs.map(name=>[name,
       require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(root,name))).digest('hex')]));
     const deadlineCycles=design.workload.latency.maxCycles;
     const latency=frames.map(m=>Number(m[2]));
-    write(design.scheduleReceipt,{basis:'rtl',inputs,deadlineCycles,rows:[{scene:'B4',frames:latency.length,
-      late:latency.filter(n=>n>deadlineCycles).length,max_cycles:Math.max(...latency)}]});
+    const observations=frames.map((m,i)=>({id:Number(m[1]),arrivalCycle:Number(starts[i][2]),latencyCycles:Number(m[2])}));
+    const measured={basis:'rtl',deadlineCycles,rows:[{scene:'B4',frames:frames.length,observations,
+      late:latency.filter(n=>n>deadlineCycles).length,max_cycles:Math.max(...latency)}]};
+    const normalized=JSON.stringify(measured);
+    write('b4-observations.json',normalized);
+    inputs['b4-observations.json']=require('node:crypto').createHash('sha256').update(normalized).digest('hex');
+    const receipt={...measured,inputs};
     write('06_doc/simulation-profile.json',{simulation:{dutTop:'phy_rebuild_pair_reader',topSource:rtl,sourceManifest:'rtl.f',parameters,roms:[],successMarker:'B4_PASS',
       metrics:[{kind:'count',name:'reader_overlap',min:1}]}});
     write('var/workflow/p3-plan.json',{systemEvidence:{burst:'B4'}});
@@ -830,10 +862,17 @@ if (process.env.HDL_WIFI_AUDIT) test('P5 rejects the archived silent B4 assertio
     assert(!absentBurst.ok && absentBurst.error.message.includes('workload.maxBurst'),String(absentBurst.error));
     assert(!absentBurst.calls.some(c=>c.opts.label === 'p1b-logic-arch'),'missing burst permitted microarchitecture dispatch');
     write('06_doc/hdl-design-profile.json',design);
+    const delayed=structuredClone(receipt);
+    delayed.rows[0].observations[1].arrivalCycle+=100000;
+    scheduleHost.approve(root,design,delayed,'b4-observations.json');
+    const wrongLoad=await runDag();
+    assert(!wrongLoad.ok && wrongLoad.error.message.includes('arrival expected'),String(wrongLoad.error));
+    assert(!wrongLoad.calls.some(c=>c.opts.label==='p2-evidence'||c.opts.label==='rtl-ready'),'changed arrivals reached P2 or RTL');
+    scheduleHost.approve(root,design,receipt,'b4-observations.json');
     const run = await runDag();
     assert(!run.ok && run.error.message.includes('compound $fatal omits values for reader_overlap'),String(run.error));
     assert(!run.calls.some(c => ['p5-golden','p6-regression','p6b-vivado-check'].includes(c.opts.label)),'costly work was dispatched');
-  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+  } finally { scheduleHost.close(); fs.rmSync(root,{recursive:true,force:true}); }
 });
 
 async function main() {

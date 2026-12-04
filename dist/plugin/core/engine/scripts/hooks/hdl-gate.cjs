@@ -22,8 +22,6 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-// Phase 1.6 裁决：logic-analyzer 回迁 core（唯一消费者是本 gate，消费内聚；
-// gate 家族整体 packs 化 + manifest 数据化分发留 Phase 2 host-concepts/manifest v3）。
 const logicAnalyzer = require('../hdl-lint/logic-analyzer.cjs');
 const { evaluateGuardBypass } = require('../lib/gate-bypass.cjs');
 const { toolInputOf } = require('../io/index.cjs');
@@ -362,6 +360,21 @@ function postEditContent(payload, filePath, runtime = {}) {
 
 // ── 主逻辑 ───────────────────────────────────────────────────────────────────
 
+function postEditDiagnostics(file, cwd) {
+  const edited = path.resolve(file);
+  const diagnostics = new Map();
+  for (const {primary,problem,report} of logicAnalyzer.screenProjectFile(edited,cwd,isSourcePath(edited))) {
+    const prefix = path.relative(primary,edited)==='' ? '' : path.relative(cwd || process.cwd(),primary)+': ';
+    const add = (code,detail) => {
+      const message = prefix+detail;
+      diagnostics.set(message,{code,message,filePath:edited});
+    };
+    if (problem || report.error) add('unverified',problem || report.error);
+    for (const item of report.violations ?? []) add(item.type,item.detail || item.type);
+  }
+  return [...diagnostics.values()];
+}
+
 function evaluate(payload, runtime = {}) {
   const source = GATE_ID;
   if (evaluateGuardBypass({ gateId: GATE_ID, payload, context: runtime.context }).allowed) {
@@ -371,7 +384,8 @@ function evaluate(payload, runtime = {}) {
   const toolName = String(payload?.tool?.name || payload?.tool_name || payload?.name || '').toLowerCase();
   const input = toolInputOf(payload);
   const filePath = String(runtime.filePath || input.file_path || input.filePath || '').trim();
-  if (!HDL_WRITE_TOOLS.has(toolName) || !filePath || !/\.(sv|v)$/i.test(filePath)) {
+  const extension = eventName==='PostToolUse' ? /\.(?:svh?|vh?)$/i : /\.(sv|v)$/i;
+  if (!HDL_WRITE_TOOLS.has(toolName) || !filePath || !extension.test(filePath)) {
     return { source, decision: 'allow', diagnostics: [] };
   }
   const fp = toNativePath(filePath) || filePath;
@@ -407,13 +421,8 @@ function evaluate(payload, runtime = {}) {
     };
   }
 
-  if (eventName === 'PostToolUse' && isSourcePath(filePath)) {
-    const report = logicAnalyzer.analyzeFile(fp);
-    const diagnostics = (report?.violations || []).map((item) => ({
-      code: item.type || 'logic-analysis',
-      message: item.detail || String(item),
-      filePath,
-    }));
+  if (eventName === 'PostToolUse') {
+    const diagnostics = postEditDiagnostics(path.resolve(payload.cwd || process.cwd(),fp),payload.cwd);
     return {
       source,
       decision: diagnostics.length > 0 ? 'warn' : 'allow',
@@ -498,21 +507,11 @@ async function main() {
   // ── PostToolUse(Write): 自动修复 + 后检查（非阻断，仅警告）───────────────
   // PreToolUse 已做硬拦截，此处仅自动修复命名 + 输出分析报告
   if ((!eventName || eventName === 'PostToolUse') && HDL_WRITE_TOOLS.has(toolName) && filePath) {
-    const isHdl = /\.(sv|v)$/i.test(filePath);
+    const isHdl = /\.(svh?|vh?)$/i.test(filePath);
     if (!isHdl) process.exit(0);
 
-    const isSrcPath = isSourcePath(filePath);
-
-    // [已移除] 命名自动修复: Hook 不改写用户源码, 见 autoFixNaming 处的说明。
-
-    // 逻辑分析报告 — 仅 01_src/ 路径，不阻断
-    if (isSrcPath) {
-      const r = logicAnalyzer.analyzeFile(fp);
-      if (r && r.violations && r.violations.length > 0) {
-        for (const v of r.violations) {
-          console.error(`[HDL-Gate] 逻辑分析: ${v.type} — ${v.detail}`);
-        }
-      }
+    for (const diagnostic of postEditDiagnostics(path.resolve(payload.cwd || process.cwd(),fp),payload.cwd)) {
+      console.error('[HDL-Gate] '+diagnostic.message);
     }
   }
 

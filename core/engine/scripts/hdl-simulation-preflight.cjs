@@ -81,17 +81,21 @@ function checkSignedSpec(spec) {
   }
 }
 
-function compiledInputs(root, spec, testbench) {
+function manifestInputs(root, manifest, implementation = false) {
   // Consume the resolved compile list used by the launcher. Unsupported switches,
   // nested command files or dynamic include paths must be flattened by the tool adapter.
-  const listed = decode(fileBytes(root,spec.sourceManifest)).split(/\r?\n/).map(s => s.trim())
+  return decode(fileBytes(root,manifest)).split(/\r?\n/).map(s => s.trim())
     .filter(line => line && !line.startsWith('#') && !line.startsWith('//'))
     .map(line => line.replace(/^"(.*)"$/,'$1')).map(name => {
       const local = path.isAbsolute(name) ? path.relative(root,name) : name;
       const actual = projectFile(root,local);
-      if (!actual || !/\.(sv|v|vh|svh)$/i.test(local)) throw Error('unresolved simulation compile input: ' + name);
+      if (!actual || (!implementation && !/\.(sv|v|vh|svh)$/i.test(local))) throw Error('unresolved ' + (implementation ? 'implementation' : 'simulation') + ' compile input: ' + name);
       return path.relative(fs.realpathSync(root),actual).split(path.sep).join('/');
     });
+}
+
+function compiledInputs(root, spec, testbench) {
+  const listed = manifestInputs(root, spec.sourceManifest);
   const top = projectFile(root,spec.topSource);
   if (!top || top === projectFile(root,testbench) || !listed.some(name => projectFile(root,name) === top)) {
     throw Error('compile manifest does not contain the signed product top separately from the testbench');
@@ -265,7 +269,7 @@ const checkSimulationPreflight = (root, plan = defaultPlan) => check(root, plan,
 const checkSimulationResult = (root, plan = defaultPlan) => check(root, plan, 'result');
 const simulationFingerprint = (root, plan = defaultPlan) => check(root, plan, 'inputs');
 module.exports = {checkSimulationPreflight, checkSimulationResult, simulationFingerprint,
-  nativeFailures, silentMetricAssertions, checkRoms, checkSignedSpec, compiledInputs, decode};
+  nativeFailures, silentMetricAssertions, checkRoms, checkSignedSpec, compiledInputs, manifestInputs, decode};
 
 if (require.main === module) {
   const {parseArgs} = require('node:util');

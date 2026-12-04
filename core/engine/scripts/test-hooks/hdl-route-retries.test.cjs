@@ -12,7 +12,7 @@ function replayReports() {
   const evidence = process.env.HARNESS_WORKFLOW_EVIDENCE;
   const output = path.join(path.dirname(evidence),'rpt');
   fs.mkdirSync(output);
-  for (const name of ['route_timing_summary.rpt','route_status.rpt']) {
+  for (const name of ['route_timing_summary.rpt','route_status.rpt','route_setup_endpoints.tsv','route_setup_families.tsv','route_setup_coverage.json']) {
     if (fs.existsSync(path.join(source,name))) fs.copyFileSync(path.join(source,name),path.join(output,name));
   }
   fs.appendFileSync('launches','1');
@@ -31,7 +31,7 @@ function harness(t,top = 'rx_clip_cancel_physical') {
   write('clock.xdc','create_clock -period 3.125 [get_ports clk]');
   write('replay.cjs','('+replayReports.toString()+')();');
   const part = 'xcvp1802-lsvc4072-2MHP-i-S';
-  function reports(name,{wns=-0.184,tns=-78.824,endpoints=1276,family='worker',clock='3.125',complete=true,version='2023.1.1'}={}) {
+  function reports(name,{wns=-0.184,tns=-78.824,endpoints=1276,family='worker',clock='3.125',complete=true,version='2023.1.1',hidden=false}={}) {
     const out = path.join(dir,name);
     fs.mkdirSync(out);
     fs.writeFileSync(path.join(out,'route_timing_summary.rpt'),[
@@ -42,6 +42,16 @@ function harness(t,top = 'rx_clip_cancel_physical') {
     ].join('\n'));
     if (complete) fs.writeFileSync(path.join(out,'route_status.rpt'),
       '# of routable nets..... : 219 :\n# of fully routed nets..... : 219 :\n# of nets with routing errors..... : 0 :\n');
+    const rows=['group\tsource\tdestination\tslack_ns\tmodule\torigin\tfile\tline'];
+    for (let i=0;i<endpoints;i++) {
+      const source=(hidden && i>0 ? 'worker' : family)+'['+i+']/C';
+      rows.push(['core',source,'select['+(i+1)+']/CE',i ? (tns-wns)/(endpoints-1) : wns,'leaf','original','-',0].join('\t'));
+    }
+    fs.writeFileSync(path.join(out,'route_setup_endpoints.tsv'),rows.join('\n')+'\n');
+    fs.writeFileSync(path.join(out,'route_setup_families.tsv'),
+      'module\tendpoints\tworst_setup_ns\tlogic_percent\troute_percent\tsource\tdestination\torigin\n'+
+      ['leaf',endpoints,wns,50,50,family+'[0]/C','select[1]/CE','original'].join('\t')+'\n');
+    require('../hdl-physical-preflight.cjs').setupInventory(out,'route',{seal:true});
     return out;
   }
   function run(runId,src,options={}) {
@@ -112,6 +122,18 @@ test('three independent host processes cannot queue a third run ahead of both na
   const complete = results.filter(r=>r.flow_ran), stopped = results.filter(r=>!r.flow_ran);
   assert.equal(stopped.length,1);
   assert.deepEqual(stopped[0].previousJobs.sort(),complete.map(r=>r.jobId).sort());
+  assert.equal(f.count(),2);
+});
+
+test('third route checks the previous target even when it drops out of the printed report',async t=>{
+  const f=harness(t);
+  const a=f.reports('start',{endpoints:2,wns:-0.184,tns:-0.28});
+  const b=f.reports('changed',{endpoints:3,wns:-0.30,tns:-0.7,family:'new',hidden:true});
+  await f.run('start',a);
+  await f.run('changed',b,{wns:-0.30});
+  const blocked=await f.run('third',b,{wns:-0.30});
+  assert.equal(blocked.flow_ran,false);
+  assert.match(blocked.reason,/retry did not improve target/);
   assert.equal(f.count(),2);
 });
 

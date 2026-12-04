@@ -2523,6 +2523,7 @@ const AUDIT_REMEDIATION_CONTRACTS = [
   ['workflow context and usage', 'workflow-context-contract.test.cjs', 30000],
   ['HDL authorized tool actions', 'hdl-workflow-host.test.cjs', 60000],
   ['HDL production workflow entry', 'run-hdl-workflow.test.cjs', 60000],
+  ['HDL full DAG evidence and scoped retries', 'hdl-token-efficiency.test.cjs', 120000],
   ['HDL signed design and vectors', 'hdl-design-preflight.test.cjs', 60000],
   ['HDL issue contracts #33-38', 'hdl-issue-contracts.test.cjs', 60000],
   ['HDL long simulation preflight', 'hdl-simulation-preflight.test.cjs', 60000],

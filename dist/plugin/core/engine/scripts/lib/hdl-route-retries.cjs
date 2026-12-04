@@ -5,20 +5,21 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {atomicWriteJson,withFileLockSync} = require('./project-scope.cjs');
 const {readJob,submitJob,waitJob} = require('./workflow-job.cjs');
-const {readRouteObservation} = require('../hdl-physical-preflight.cjs');
+const {readRouteObservation,setupInventory,retryBlocker} = require('../hdl-physical-preflight.cjs');
 
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const active = job => job.status === 'running' || job.status === 'queued';
 
-function routeObservation(state, job, profile) {
+function routeObservation(state, job, profile, retryFamily) {
   if (!['succeeded','failed'].includes(job.status) || !Number.isInteger(job.exitCode)) return null;
   // Only use this actual job's private outputs, including failed timing runs.
   const dir = path.join(state,job.jobId,'result');
-  function readPrivate(file) {
+  function privatePath(file) {
     const rel = path.relative(dir,fs.realpathSync.native(file));
     if (rel === '..' || rel.startsWith('..'+path.sep) || path.isAbsolute(rel)) throw Error('invalid report location');
-    return fs.readFileSync(file,'utf8');
+    return file;
   }
+  const readPrivate = file=>fs.readFileSync(privatePath(file),'utf8');
   try {
     if (job.evidencePath !== path.join(dir,'evidence.json')) return null;
     const data = JSON.parse(readPrivate(job.evidencePath).replace(/^\uFEFF/,''));
@@ -32,13 +33,28 @@ function routeObservation(state, job, profile) {
     if (!native || !version || (native.version !== version && !native.version.startsWith(version+'.')) ||
         (profile.vivadoVersion && !String(data.vivado_version).includes(profile.vivadoVersion)) ||
         native.wns !== data.route?.wns || native.whs !== data.route?.whs) return null;
-    return {jobId:job.jobId,...native};
+    const observation = {jobId:job.jobId,...native};
+    if (retryFamily) {
+      try {
+        for (const suffix of ['endpoints.tsv','families.tsv','coverage.json'])
+          privatePath(path.join(reports,'route_setup_'+suffix));
+        observation.inventory=setupInventory(reports,'route',{retryFamily,stageSummary:data.route});
+      } catch (error) { observation.inventory={status:'invalid',reason:error.message}; }
+    }
+    return observation;
   } catch { return null; }
 }
 
-function noGain(first, next) {
-  return first && next && first.family === next.family && first.tool === next.tool && JSON.stringify(first.clocks) === JSON.stringify(next.clocks) &&
-    next.wns <= first.wns && next.tns <= first.tns && next.failingSetup >= first.failingSetup;
+function retryReason(state,profile,first,next) {
+  if (!first || !next || first.tool!==next.tool || JSON.stringify(first.clocks)!==JSON.stringify(next.clocks)) return;
+  // Reopen both private exports. A changed worst path in a short report does not
+  // establish whether the first failing family was repaired.
+  const inventories=[first,next].map(old=>{
+    const observed=routeObservation(state,readJob(state,old.jobId),profile,first.family);
+    return observed && Object.keys(old).every(k=>JSON.stringify(observed[k])===JSON.stringify(old[k]))
+      ? observed.inventory : null;
+  });
+  return retryBlocker(...inventories);
 }
 
 function routeRetryGuard(state, root, profile, inputs, inputsCurrent) {
@@ -83,10 +99,11 @@ function routeRetryGuard(state, root, profile, inputs, inputsCurrent) {
           }
           if (record.pending) return {wait:record.pending};
           const [first,next] = record.last;
-          if (noGain(first,next)) {
-            const reason = 'Vivado route retry blocked before submission: '+next.family+
-              ' made no improvement in WNS ('+first.wns+' -> '+next.wns+' ns), TNS ('+first.tns+' -> '+next.tns+
-              ' ns) or failing endpoints ('+first.failingSetup+' -> '+next.failingSetup+'); revise RTL or constraints';
+          const blocker = retryReason(state,profile,first,next);
+          if (blocker) {
+            const reason = 'Vivado route retry blocked before submission: '+first.family+' '+blocker+
+              '. Global WNS ('+first.wns+' -> '+next.wns+' ns), TNS ('+first.tns+' -> '+next.tns+
+              ' ns), failing endpoints ('+first.failingSetup+' -> '+next.failingSetup+')';
             return {reason,previousJobs:[first.jobId,next.jobId]};
           }
           if (!inputsCurrent()) throw Error('Inputs changed before Vivado submission');

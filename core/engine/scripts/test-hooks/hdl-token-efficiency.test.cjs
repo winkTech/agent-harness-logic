@@ -185,7 +185,14 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
     "  const file='02_sim/'+mod+'-observation.json';",
     "  const capture=JSON.stringify({port:'o_y',lanes:['word'],samples:[{id:0,values:[2]}]});",
     "  fs.writeFileSync(file,capture);",
-    "  fs.writeFileSync(out, JSON.stringify({ module: mod, status: 'PASS', compared_points: 16, mismatches: 0, max_error_lsb: 0, observations:{o_y:{file,sha256:crypto.createHash('sha256').update(capture).digest('hex')}} }));",
+    "  const timingFile = 'var/audit/'+mod+'-timing-receipt.json';",
+    "  const leafTiming = fs.existsSync(timingFile) ? JSON.parse(fs.readFileSync(timingFile,'utf8')) : undefined;",
+    "  const drop = process.env.TEST_DROP_P3_AFTER_READINESS;",
+    "  if (drop === 'plan-and-prep') fs.unlinkSync('var/workflow/p3-plan.json');",
+    "  if (drop === 'plan-and-prep' || drop === 'prep') fs.unlinkSync('var/workflow/p3/'+mod+'.json');",
+    "  if (drop === 'probe') fs.unlinkSync('var/audit/'+mod+'-checker-fault.json');",
+    "  if (drop === 'checker') fs.writeFileSync('02_sim/check_'+mod+'.py','raise SystemExit(0)\\n');",
+    "  fs.writeFileSync(out, JSON.stringify({ module: mod, status: 'PASS', compared_points: 16, mismatches: 0, max_error_lsb: 0, leafTiming, observations:{o_y:{file,sha256:crypto.createHash('sha256').update(capture).digest('hex')}} }));",
     "  process.exit(0);",
     "}",
     "if (mode === 'reg') {",
@@ -194,8 +201,8 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
     "  fs.writeFileSync(out, JSON.stringify({ status: 'PASS', compared_points: 32, mismatches: 0, modules: mods, cases: { full: { status: 'PASS', compared_points: 32 } } }));",
     "  process.exit(0);",
     "}",
+    "if (mode === 'vivado-system') { frozenSystem.replayPhysical(out); process.exit(0); }",
     "if (mode === 'vivado') {",
-    "  if (mod === 'bench_top') { frozenSystem.replayPhysical(out); process.exit(0); }",
     "  fs.writeFileSync(out, JSON.stringify({",
     "    tool: 'vivado_flow', vivado_version: '2023.1', top: mod, part: 'xc7a35t', ok: true, aborted: false, constrained: true,",
     "    stages_run: ['rtlcheck', 'synth'], blocking: [],",
@@ -238,7 +245,7 @@ function createSeededProject(root, modules, { withGolden = false, badRtlRedline 
     },
   };
   if (modules.length > 1) {
-    Object.assign(profiles.vivado,{args:[runnerPath,'vivado','bench_top'],inputs:systemFixture.inputs,
+    Object.assign(profiles.vivado,{args:[runnerPath,'vivado-system','bench_top'],inputs:systemFixture.inputs,
       top:'bench_top',part:systemFixture.part,scope:'ooc'});
     profiles.regression.inputs = systemFixture.inputs;
   }
@@ -297,6 +304,104 @@ function makeAgent(projectRoot, { fixRedlineOnDebug = false, touchRtlOnDebug = f
     return `${label} completed`;
   };
 }
+
+test('full DAG enforces P3 and leaf timing before P5', async t => {
+  const mod = 'bench_top';
+  for (const scenario of ['single-hard-deadline','no-plan-at-start','invalid-golden-at-start', 'plan-lost-after-readiness', 'prep-lost-after-readiness', 'probe-lost-after-readiness','checker-changed-after-readiness', 'plan-lost-before-P45', 'missing-timing', 'packed-control', 'unknown-control', 'complete']) {
+    await t.test(scenario, async t => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(),'p4-dag-'));
+      t.after(() => fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5}));
+      const root = path.join(tmp,'project');
+      const seeded = createSeededProject(root,[mod],{withGolden:true});
+      const planRel = 'var/workflow/p3-plan.json';
+      const planPath = path.join(root,planRel);
+      const prepPath = path.join(root,'var/workflow/p3',mod+'.json');
+      const plan = JSON.parse(fs.readFileSync(planPath,'utf8'));
+      const rtl = '01_src/00_hdl/'+mod+'/'+mod+'.sv';
+      const spec = {required:true,top:mod,part:'xc7a100tcsg324-2',clock:'i_clk',periodNs:10,inputs:[rtl]};
+      plan.leafTiming[mod] = spec;
+      if (scenario==='packed-control' || scenario==='unknown-control') {
+        const shape=scenario==='packed-control' ? '[3:0][3:0]' : '[$bits(i_x)-1:0]';
+        const file=path.join(root,rtl);
+        fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('[15:0] ri_x, ro_y',shape+' ri_x, ro_y'));
+        plan.leafTiming[mod]={required:false,reason:'registered increment',inputs:[rtl],maxFanout:8};
+      }
+      if (scenario==='invalid-golden-at-start') {
+        const tap=plan.observations[mod][0];
+        const data={stage:tap.stage,lanes:tap.lanes,samples:[{id:0,values:['invalid-word']}]};
+        fs.writeFileSync(path.join(root,tap.reference.file),JSON.stringify(data));
+        tap.reference.sha256=sha(JSON.stringify(data));
+      }
+      fs.writeFileSync(planPath,JSON.stringify(plan));
+      const prep = JSON.parse(fs.readFileSync(prepPath,'utf8'));
+      prep.hashes[planRel] = sha(fs.readFileSync(planPath));
+      fs.writeFileSync(prepPath,JSON.stringify(prep));
+      if (scenario === 'no-plan-at-start') fs.unlinkSync(planPath);
+      if (['single-hard-deadline','complete'].includes(scenario)) {
+        fs.writeFileSync(path.join(root,'06_doc/hdl-design-profile.json'),JSON.stringify({
+          workload:{latency:{hardDeadline:scenario==='single-hard-deadline',maxCycles:20}}
+        }));
+      }
+      if (scenario === 'plan-lost-after-readiness') seeded.profiles.simulate[mod].env = {TEST_DROP_P3_AFTER_READINESS:'plan-and-prep'};
+      if (scenario === 'prep-lost-after-readiness') seeded.profiles.simulate[mod].env = {TEST_DROP_P3_AFTER_READINESS:'prep'};
+      if (scenario === 'probe-lost-after-readiness') seeded.profiles.simulate[mod].env = {TEST_DROP_P3_AFTER_READINESS:'probe'};
+      if (scenario === 'checker-changed-after-readiness') seeded.profiles.simulate[mod].env = {TEST_DROP_P3_AFTER_READINESS:'checker'};
+      if (['complete','plan-lost-before-P45','probe-lost-after-readiness','checker-changed-after-readiness'].includes(scenario)) {
+        const file = 'var/audit/leaf-timing.rpt';
+        const report = require('./fixtures/hdl-benchmark-capture.json').reports['synth_timing_summary.rpt'];
+        fs.writeFileSync(path.join(root,file),report);
+        fs.writeFileSync(path.join(root,'var/audit/'+mod+'-timing-receipt.json'),JSON.stringify({
+          ...require('./fixtures/hdl-p3-contract.cjs').captureFixtureRun(root,mod,report),report:{file,sha256:sha(report)},
+        }));
+      }
+      const reviewer = makeAgent(root);
+      const result = await runHdlWorkflow({
+        projectRoot:root,stateDir:path.join(tmp,'state'),runId:scenario,profiles:seeded.profiles,
+        agent:async (prompt,opts) => {
+          if(scenario==='plan-lost-before-P45' && opts.label==='final-verify-'+mod) {
+            fs.unlinkSync(planPath);
+            fs.unlinkSync(prepPath);
+          }
+          return reviewer(prompt,opts);
+        },
+        args:{modules:[mod],part:seeded.profiles.vivado.part,goldenBaseline:seeded.goldenBaseline,confirmAllCheckpoints:true,
+          securityModules:scenario==='plan-lost-before-P45' ? [mod] : []},
+      });
+      const events = fs.readFileSync(result.eventPath,'utf8').trim().split('\n').map(JSON.parse);
+      const evidence = label => events.find(e => e.type==='action-end' && e.label===label);
+      const p5 = events.some(e => e.phase?.startsWith('Phase 5') || e.label?.startsWith('p5-'));
+      assert.equal(result.status,scenario==='complete' ? 'completed' : 'failed',result.error);
+      assert.equal(p5,scenario==='complete');
+      assert.equal(events.some(e=>e.label==='p8-report'),scenario==='complete');
+      if (scenario==='single-hard-deadline') {
+        assert.match(result.error,/systemSignoff/);
+        assert.ok(!events.some(e=>e.action==='simulate' || e.label==='rtl-'+mod));
+        return;
+      }
+      const invalidAtStart=['no-plan-at-start','invalid-golden-at-start'].includes(scenario);
+      assert.equal(evidence('rtl-ready')?.ok,!invalidAtStart);
+      if (invalidAtStart) {
+        assert.ok(!events.some(e=>e.action==='simulate' || e.label==='rtl-'+mod));
+        assert.match(result.error,scenario==='no-plan-at-start' ? /p3-plan/i : /invalid Golden word/);
+      } else {
+        if (scenario==='complete') assert.equal(evidence('p45-evidence')?.ok,true,result.error);
+        else assert.match(result.error,/p4_rtl|p45_evidence_gate/);
+        if(scenario==='packed-control') assert.match(result.error,/扇出.*32.*8.*OOC/);
+        if(scenario==='unknown-control') assert.match(result.error,/unverified.*OOC/);
+        if(scenario==='missing-timing') assert.match(result.error,/unverified OOC target/);
+        if(scenario==='plan-lost-after-readiness') assert.match(result.error,/P3.*plan/i);
+        if(scenario==='prep-lost-after-readiness') assert.match(result.error,/missing P3 preparation record/i);
+        if(scenario==='probe-lost-after-readiness') assert.match(result.error,/missing or empty: .*checker-fault/);
+        if(scenario==='checker-changed-after-readiness') assert.match(result.error,/artifact changed: .*check_bench_top/);
+        if(scenario==='plan-lost-before-P45') {
+          assert.ok(events.some(e=>e.label==='final-verify-'+mod));
+          assert.equal(evidence('p45-evidence')?.ok,false,result.error);
+          assert.match(result.error,/P3.*plan/i);
+        }
+      }
+    });
+  }
+});
 
 test('5-scenario benchmark achieves >=45% dispatch & token reduction over 0.1.7 while preserving all gates', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hdl-bench-5-'));

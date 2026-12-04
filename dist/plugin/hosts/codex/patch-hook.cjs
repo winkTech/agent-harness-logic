@@ -114,7 +114,7 @@ function main() {
   const timingMessages=[];
   for (const event of patchInputs(payload)) {
     if(mode==='verify' && event.hook_event_name==='PostToolUse' &&
-        ['Write','Edit','MultiEdit'].includes(event.tool_name) && /\.(?:sv|v)$/i.test(event.tool_input?.file_path||'')){
+        ['Write','Edit','MultiEdit'].includes(event.tool_name) && /\.(?:svh?|vh?)$/i.test(event.tool_input?.file_path||'')){
       const outcome=require('../../core/engine/scripts/hooks/hdl-gate.cjs').evaluate(event);
       for(const item of outcome.diagnostics)timingMessages.push(item.filePath+': '+item.message);
     }

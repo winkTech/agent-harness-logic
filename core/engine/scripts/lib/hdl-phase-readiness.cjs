@@ -200,14 +200,25 @@ function checkVerification(root, mod, expectedModel) {
     if (data.openInterfaceIssues.length) throw new Error('open P3 interface issue for ' + mod + ': ' + data.openInterfaceIssues.join(', '));
   }
   if (expectedModel !== undefined) required.push(fixedReceipt);
+  checkVerificationProbes(root, mod, data, scenarios);
+  checkHashes(root, data.hashes, required);
+  if (projectFile(root, data.reference) === projectFile(root, `02_sim/tv/${mod}_tv.txt`)) {
+    throw new Error('P3 vector file cannot serve as its own generator: ' + mod);
+  }
+  return plan.interfaceContractSha256;
+}
+
+function checkVerificationProbes(root, mod, data, scenarios = []) {
   const probes = new Set();
   for (const component of ['tb', 'checker']) {
     for (const kind of ['good', 'fault']) {
       const record = data.probes?.[component]?.[kind];
       if (!record || probes.has(record)) throw new Error('missing or reused P3 probe: ' + mod + '/' + component + '/' + kind);
       probes.add(record);
-      required.push(record);
-      const run = readRecord(root, record);
+      const digest = createHash('sha256');
+      const run = readRecord(root, record, digest);
+      if (!Object.hasOwn(data.hashes ?? {}, record)) throw new Error('missing artifact digest: ' + record);
+      if (digest.digest('hex') !== data.hashes[record]) throw new Error('artifact changed: ' + record);
       if (run?.module !== mod || run.component !== component || run.kind !== kind || !positiveCount(run.compared_points)
           || !Number.isSafeInteger(run.mismatches) || run.mismatches < 0 || run.mismatches > run.compared_points
           || (kind === 'good' ? run.exitCode !== 0 || run.mismatches !== 0 : !positiveCount(run.exitCode) || !positiveCount(run.mismatches))) {
@@ -218,11 +229,6 @@ function checkVerification(root, mod, expectedModel) {
       }
     }
   }
-  checkHashes(root, data.hashes, required);
-  if (projectFile(root, data.reference) === projectFile(root, `02_sim/tv/${mod}_tv.txt`)) {
-    throw new Error('P3 vector file cannot serve as its own generator: ' + mod);
-  }
-  return plan.interfaceContractSha256;
 }
 
-module.exports = { projectFile, checkFixedPoint, checkVerification, localTestSources, expandLocalSources };
+module.exports = { projectFile, checkHashes, checkFixedPoint, checkVerification, checkVerificationProbes, localTestSources, expandLocalSources };

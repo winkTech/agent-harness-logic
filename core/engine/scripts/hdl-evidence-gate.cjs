@@ -27,13 +27,13 @@
  *   - arch: 06_doc/architecture.yaml 存在, 且含 modules/pipeline_stages/
  *     fsm_states/bit_width/latency 字段 (缺字段 = warning, 不 FAIL —— 与旧行为一致)
  *   - modules: 02_sim/check_results/<mod>.json 每个都存在、可解析、
- *     status === 'PASS' 且 compared_points > 0
+ *     status === 'PASS'、compared_points > 0，且当前模块的 P3 记录、探针、取点与时序证据有效
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { projectFile, checkFixedPoint, checkVerification, expandLocalSources } = require('./lib/hdl-phase-readiness.cjs');
+const { projectFile, checkHashes, checkFixedPoint, checkVerification, checkVerificationProbes, expandLocalSources } = require('./lib/hdl-phase-readiness.cjs');
 const { resolvePackAsset } = require('./lib/pack-config.cjs');
 
 // Phase 2.4：防写开关双名兼容（宿主名映射集中在 io/env.cjs，本文件不出现宿主词）。
@@ -61,6 +61,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--project-root') out.projectRoot = argv[++i] || '.';
     else if (a === '--arch') out.arch = true;
+    else if (a === '--module-only') out.moduleOnly = true;
     else if (a === '--system-phase') {
       out.systemPhase = argv[++i];
       if (!['load','design','vectors','integration','result','regression','physical'].includes(out.systemPhase))
@@ -86,6 +87,7 @@ function parseArgs(argv) {
       out.hardLimits[pair[1]] = Number(pair[2]);
     }
     else if (a === '--lite') out.lite = true;
+    else if (a === '--allow-unverified-timing') out.allowUnverifiedTiming = true;
     else if (a === '--redlines') out.redlines = true;
     else if (a === '--modules') out.modules = String(argv[++i] || '').split(',').map(s => s.trim()).filter(Boolean);
     else if (a === '--vivado-summary') {
@@ -244,7 +246,7 @@ function checkArch(projectRoot) {
   return { ok: true, result };
 }
 
-function checkModule(projectRoot, mod) {
+function checkModule(projectRoot, mod, opts = {}) {
   const jsonPath = path.join(projectRoot, '02_sim', 'check_results', `${mod}.json`);
   const entry = { module: mod, path: jsonPath.replace(/\\/g, '/'), pass: false };
   if (!fs.existsSync(jsonPath)) {
@@ -323,10 +325,20 @@ function checkModule(projectRoot, mod) {
   }
   if (typeof data.rtlSha256 === 'string') {
     const primaryRtl = existingRels.find((r) => r.startsWith('01_src/00_hdl/') || r.startsWith('rtl/'));
-    if (primaryRtl && sha256File(projectFile(projectRoot, primaryRtl)) !== data.rtlSha256) {
+    if (!primaryRtl) {
+      entry.reason = `missing primary RTL source for rtlSha256 verification (${mod})`;
+      return entry;
+    }
+    if (sha256File(projectFile(projectRoot, primaryRtl)) !== data.rtlSha256) {
       entry.reason = `stale evidence: RTL digest mismatch for ${primaryRtl}`;
       return entry;
     }
+  }
+  const hasRtl = existingRels.some((r) => r.startsWith('01_src/00_hdl/') || r.startsWith('rtl/'));
+  const hasSim = existingRels.some((r) => r.startsWith('02_sim/'));
+  if (hasSim && !hasRtl) {
+    entry.reason = `missing RTL source for module ${mod} (simulation files exist without RTL)`;
+    return entry;
   }
   const runtimeInputs = expandLocalSources(projectRoot, existingRels);
   if (data.vectorExport !== undefined) {
@@ -349,13 +361,39 @@ function checkModule(projectRoot, mod) {
     }
   }
 
+  let timingOutcome = null;
   try {
-    const planName='var/workflow/p3-plan.json';
-    const plan=projectFile(projectRoot,planName);
-    const preparation=projectFile(projectRoot,'var/workflow/p3/'+mod+'.json');
-    if (preparation && (!plan || JSON.parse(readTextNoBom(preparation)).hashes?.[planName]!==sha256File(plan))) throw Error('missing or stale P3 module contract for '+mod);
-    if (plan) require('./lib/hdl-module-contracts.cjs').checkModuleContract(projectRoot,mod,JSON.parse(readTextNoBom(plan)),data,runtimeInputs);
-  } catch(error){entry.reason=error.message;return entry;}
+    const planName = 'var/workflow/p3-plan.json';
+    const planFile = projectFile(projectRoot, planName);
+    if (!planFile) throw Error('missing P3 plan: ' + planName);
+    const prepFile = projectFile(projectRoot, 'var/workflow/p3/' + mod + '.json');
+    if (!prepFile) throw Error('missing P3 preparation record for ' + mod);
+    const prep = JSON.parse(readTextNoBom(prepFile));
+    if (prep?.module !== mod) throw Error('P3 preparation module mismatch for ' + mod);
+    const bytes = fs.readFileSync(planFile);
+    if (prep.hashes?.[planName] !== crypto.createHash('sha256').update(bytes).digest('hex')) {
+      throw Error('stale P3 module contract for ' + mod);
+    }
+    const plan = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+    timingOutcome = require('./lib/hdl-module-contracts.cjs').checkModuleContract(projectRoot, mod, plan, data, runtimeInputs, opts);
+    if (plan.modules || prep.reference || plan.strategySha256 || projectFile(projectRoot,'06_doc/verification_strategy.md')) {
+      checkVerification(projectRoot, mod);
+    } else {
+      checkVerificationProbes(projectRoot, mod, prep);
+      checkHashes(projectRoot, prep.hashes, [planName]);
+    }
+  } catch(error){
+    if(error.timingStatus==='unverified') entry.timingStatus='unverified';
+    entry.reason=error.message;
+    return entry;
+  }
+  if (timingOutcome?.timingStatus) entry.timingStatus = timingOutcome.timingStatus;
+  if (timingOutcome?.timingStatus === 'unverified') {
+    entry.functionalHandoff = true;
+    entry.timingUnverifiedReason = timingOutcome.reason;
+    entry.reason = 'physical OOC signoff remains pending: ' + timingOutcome.reason;
+    return entry;
+  }
   entry.pass = true;
   entry.compared_points = points;
   entry.max_error_lsb = data.max_error_lsb ?? 0;
@@ -569,6 +607,20 @@ function main() {
     report.system = require('./lib/hdl-system-evidence.cjs').checkSystemPhase(opts.projectRoot, opts.systemPhase, opts);
     report.failures.push(...report.system.failures);
   }
+  // The single-module DAG omits system checkpoints. Do not let that silently
+  // discard a declared hard workload, including one introduced during review.
+  if (opts.moduleOnly) {
+    const file = path.join(opts.projectRoot,'06_doc','hdl-design-profile.json');
+    if (fs.existsSync(file)) {
+      try {
+        const profile = JSON.parse(readTextNoBom(file));
+        const cases = require('./lib/hdl-design-contracts.cjs').signedScheduleCases(profile);
+        if (cases) report.failures.push('Hard schedule requires systemSignoff:true from P1a');
+      } catch (error) {
+        report.failures.push('Check design profile before dispatch. For hard deadlines use systemSignoff:true from P1a. '+error.message);
+      }
+    }
+  }
   if (opts.checklist) {
     try { report.checklist = checklistInventory(opts.checklist); }
     catch (err) { report.failures.push(err.message); }
@@ -613,7 +665,8 @@ function main() {
       if (!report.failures.length) report.rtlReady = opts.modules;
     }
   } else if (!opts.systemPhase && opts.modules.length > 0) {
-    report.modules = opts.modules.map(mod => checkModule(opts.projectRoot, mod));
+    report.modules = opts.modules.map(mod => checkModule(opts.projectRoot, mod, { allowUnverifiedTiming: opts.allowUnverifiedTiming === true }));
+    if (report.modules.some(m => m.timingStatus === 'unverified')) report.timingStatus = 'unverified';
     for (const m of report.modules) {
       if (!m.pass) {
         report.ok = false;

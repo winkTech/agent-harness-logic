@@ -131,6 +131,7 @@ test('hdl-evidence-gate checkModule rejects post-simulation edits to RTL or tran
   fs.writeFileSync(defsPath, '`define ALU_W 16\n');
   fs.writeFileSync(rtlPath, '`include "alu_defs.svh"\nmodule alu; endmodule\n');
   fs.writeFileSync(resPath, JSON.stringify({ module: 'alu', status: 'PASS', compared_points: 64, mismatches: 0 }));
+  require('./fixtures/hdl-p3-contract.cjs').prepareModule(tmp,'alu');
 
   assert.equal(checkModule(tmp, 'alu').pass, true);
 

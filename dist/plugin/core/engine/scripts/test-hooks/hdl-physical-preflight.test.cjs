@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
-const {checkPhysicalReports} = require('../hdl-physical-preflight.cjs');
+const {checkPhysicalReports,setupInventory} = require('../hdl-physical-preflight.cjs');
 const cli = require.resolve('../hdl-physical-preflight.cjs');
 
 // Minimal report rows from the archived P6b top. Keep the global and per-clock
@@ -73,16 +73,112 @@ test('mild estimated violation can proceed in OOC; required reports and expected
 
 test('unchanged family and no timing improvement stop a repeated strategy, an improving candidate remains eligible', t => {
   const a = fixture(t), b = fixture(t);
-  for (const f of [a,b]) {
-    f.write('timing_summary', f.timing.replaceAll('-19.819', '-1.5'));
+  function exportOne(f,slack) {
+    f.write('timing_summary', f.timing.replaceAll('-19.819', String(slack)).replaceAll('236391','1').replace('-357501.188',String(slack)));
     f.write('drc', 'Violations found: 0');
+    const {source:src,destination:dst}=checkPhysicalReports(f.dir,{scope:'ooc'}).criticalPath;
+    fs.writeFileSync(path.join(f.dir,'synth_setup_endpoints.tsv'),
+      'group\tsource\tdestination\tslack_ns\tmodule\torigin\tfile\tline\n'+
+      ['clk',src,dst,slack,'leaf','original','-',0].join('\t')+'\n');
+    fs.writeFileSync(path.join(f.dir,'synth_setup_families.tsv'),
+      'module\tendpoints\tworst_setup_ns\tlogic_percent\troute_percent\tsource\tdestination\torigin\n'+
+      ['leaf',1,slack,70,30,src,dst,'original'].join('\t')+'\n');
+    assert.equal(spawnSync(process.execPath,[cli,'--seal-setup',f.dir,'synth']).status,0);
   }
+  for (const f of [a,b]) exportOne(f,-1.5);
   const family = checkPhysicalReports(a.dir, {scope:'ooc'}).families[0];
   const args = [cli, '--reports', b.dir, '--scope','ooc','--previous-reports', a.dir, '--retry-family', family];
   const run = () => spawnSync(process.execPath, args, {encoding:'utf8'});
   assert.match(run().stdout, /retry did not improve/);
-  b.write('timing_summary', b.timing.replaceAll('-19.819', '-1.1'));
+  exportOne(b,-1.1);
   assert.equal(run().status, 0);
+  fs.unlinkSync(path.join(b.dir,'synth_setup_coverage.json'));
+  assert.equal(run().status,1);
+});
+
+test('setup attribution binds every endpoint to the current report and retries compare the requested module', t => {
+  const make=(second=-0.8,owner='leaf_b',origin='original')=>{
+    const f=fixture(t);
+    f.write('timing_summary',f.timing.replaceAll('-19.819','-1.5').replaceAll('236391','2').replace('-357501.188',String(second-1.5))
+      .replace(/Source: .+/,'Source: a/s/Q').replace(/Destination: .+/,'Destination: a/d/D'));
+    f.write('drc','Violations found: 0');
+    const detail='group\tsource\tdestination\tslack_ns\tmodule\torigin\tfile\tline\n'+
+      'clk\ta/s/Q\ta/d/D\t-1.5\tleaf_a\toriginal\t-\t0\n'+
+      ['clk','b/s/Q','b/d/D',second,owner,origin,'-',0].join('\t')+'\n';
+    const rows='module\tendpoints\tworst_setup_ns\tlogic_percent\troute_percent\tsource\tdestination\torigin\n'+
+      'leaf_a\t1\t-1.5\t70\t30\ta/s/Q\ta/d/D\toriginal\n'+
+      [owner,1,second,50,50,'b/s/Q','b/d/D',origin].join('\t')+'\n';
+    fs.writeFileSync(path.join(f.dir,'synth_setup_endpoints.tsv'),detail);
+    fs.writeFileSync(path.join(f.dir,'synth_setup_families.tsv'),rows);
+    const seal=()=>spawnSync(process.execPath,[cli,'--seal-setup',f.dir,'synth'],{encoding:'utf8'});
+    const checked=seal();
+    assert.equal(checked.status,0,checked.stderr);
+    return {...f,seal};
+  };
+  const a=make(), b=make(), improved=make(-0.3), lost=make(-0.8,'unknown','unresolved');
+  const read=f=>checkPhysicalReports(f.dir,{scope:'ooc',requireSetupInventory:true});
+  assert.equal(read(a).attribution.status,'complete');
+  assert.equal(read(a).pass,true);
+  assert.equal(checkPhysicalReports(a.dir,{scope:'ooc',stageSummary:{attribution_status:'complete',setup_expected:1,
+    setup_enumerated:1,setup_attributed:1}}).pass,false,'summary cannot contradict the underlying report');
+  assert.equal(read(a).attribution.attributed,2);
+  assert.ok(read(a).families.includes('module:leaf_b'));
+  assert.equal(read(lost).attribution.status,'partial');
+  assert.equal(read(lost).attribution.attributed,1);
+  assert.equal(read(lost).pass,false);
+  const retry=f=>spawnSync(process.execPath,[cli,'--retry-only','--reports',f.dir,'--scope','ooc',
+    '--previous-reports',a.dir,'--retry-family','module:leaf_b'],{encoding:'utf8'});
+  assert.equal(retry(b).status,1);
+  assert.equal(retry(improved).status,0,'leaf B improves even while global WNS stays on A');
+  assert.equal(retry(lost).status,1,'lost attribution cannot prove a family disappeared');
+  fs.appendFileSync(path.join(improved.dir,'synth_timing_summary.rpt'),'\nchanged report\n');
+  assert.equal(retry(improved).status,1);
+  const detail=path.join(b.dir,'synth_setup_endpoints.tsv');
+  const lines=fs.readFileSync(detail,'utf8').trimEnd().split('\n');
+  const table=path.join(b.dir,'synth_setup_families.tsv');
+  fs.writeFileSync(detail,lines.slice(0,2).join('\n')+'\n');
+  fs.writeFileSync(table,fs.readFileSync(table,'utf8').split('\n').slice(0,2).join('\n')+'\n');
+  assert.match(b.seal().stdout,/partial setup_expected 2 setup_enumerated 1 setup_attributed 1/);
+  assert.equal(retry(b).status,1);
+  for (const rows of [[lines[0],lines[1],lines[1]],[...lines,lines[2]]]) {
+    fs.writeFileSync(detail,rows.join('\n')+'\n');
+    assert.notEqual(b.seal().status,0);
+    assert.equal(read(b).pass,false);
+  }
+});
+
+test('sealing and reading check the claimed source line, unique module and delay split', t => {
+  const f=fixture(t), source=path.join(f.dir,'owners.sv');
+  f.write('timing_summary',f.timing.replaceAll('-19.819','-1').replaceAll('236391','1').replace('-357501.188','-1'));
+  fs.writeFileSync(source,[
+    '`timescale 1ns/1ps','/* module fake; endmodule */ module automatic leaf;',
+    'string s="endmodule `ifdef"; // module ignored','endmodule',
+    'module other; endmodule','module a; endmodule module b; endmodule'
+  ].join('\r\n'));
+  const seal=(name='leaf',line=3,logic='33.333',route='66.666')=>{
+    fs.writeFileSync(path.join(f.dir,'synth_setup_endpoints.tsv'),
+      'group\tsource\tdestination\tslack_ns\tmodule\torigin\tfile\tline\n'+
+      ['clk','start/C','end/D',-1,name,'source',source,line].join('\t')+'\n');
+    fs.writeFileSync(path.join(f.dir,'synth_setup_families.tsv'),
+      'module\tendpoints\tworst_setup_ns\tlogic_percent\troute_percent\tsource\tdestination\torigin\n'+
+      [name,1,-1,logic,route,'start/C','end/D','source'].join('\t')+'\n');
+    return setupInventory(f.dir,'synth',{seal:true});
+  };
+  const read=()=>setupInventory(f.dir,'synth');
+  assert.equal(seal().status,'complete');
+  assert.equal(read().status,'complete');
+  fs.appendFileSync(source,'\n// changed');
+  assert.throws(read,/stale/);
+  for (const pair of [['stranger',3],['leaf',999],['leaf',5],['a',6]]) {
+    assert.throws(()=>seal(...pair),/source provenance/);
+  }
+  assert.equal(seal('other',5,0,100).status,'complete');
+  for (const split of [[95,95],[20,20],[-1,101],['0x28',60],['NA','NA']]) {
+    assert.equal(seal('leaf',3,...split).status,'partial');
+    assert.equal(read().missingDelay,1);
+  }
+  fs.writeFileSync(source,'`ifdef USE_A\nmodule active_a;\n`else\nmodule inactive_b;\n`endif\nreg q;\nendmodule\n');
+  assert.throws(()=>seal('inactive_b',6),/source provenance/);
 });
 
 test('CDC requires native summary rows, counts instances rather than rule classes', t => {
@@ -226,5 +322,5 @@ test('real P6b failed board and P4 released OOC reports keep distinct verdicts',
   const family = checkPhysicalReports(baseline, {scope:'ooc', stage:'route'}).criticalPath.family;
   const retry = spawnSync(process.execPath, [cli, '--retry-only', '--reports', candidate, '--scope','ooc','--stage','route','--previous-reports', baseline, '--retry-family', family], {encoding:'utf8'});
   assert.equal(retry.status, 1);
-  assert.match(retry.stdout, /retry did not improve/);
+  assert.match(retry.stdout, /complete setup attribution required/);
 });

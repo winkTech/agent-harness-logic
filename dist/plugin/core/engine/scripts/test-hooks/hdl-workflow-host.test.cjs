@@ -10,6 +10,7 @@ function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'hdl-actions-'));
   t.after(() => fs.rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}));
   const projectRoot = fs.mkdirSync(path.join(dir,'project'),{recursive:true});
+  require('./fixtures/hdl-p3-contract.cjs').prepareModule(projectRoot,'fixture');
   const stateDir = path.join(dir,'state');
   const file = (name,value) => fs.writeFileSync(path.join(projectRoot,name),value);
   file('approved.cjs',[

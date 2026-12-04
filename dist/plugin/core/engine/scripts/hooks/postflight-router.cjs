@@ -450,7 +450,7 @@ async function route(payload, injected = {}) {
 
   if (isSuccess && WRITE_TOOLS.has(toolKey)) {
     const edited = payload.tool_input?.file_path ?? payload.tool_input?.filePath ?? payload.tool?.input?.file_path;
-    if (typeof edited === 'string' && /\.(?:sv|v)$/i.test(edited)) {
+    if (typeof edited === 'string' && /\.(?:svh?|vh?)$/i.test(edited)) {
       await invoke(results, 'hdl-gate', () => require('./hdl-gate.cjs').evaluate(payload,{filePath:edited}));
     }
     verificationResult = await invoke(

@@ -366,6 +366,7 @@ const modules = args?.modules || [];
 let moduleOrder = args?.moduleOrder || modules;
 const liteMode = args?.lite === true;
 const systemFlow = modules.length > 1 || args?.systemSignoff === true || args?.productRelease === true;
+const moduleOnlyFlags = systemFlow ? [] : ['--module-only'];
 let reviewedLoadScope, reviewedSystemScope, registeredSystemJobs, acceptedP5;
 let releaseTarget, releaseEligible = false, coreOocEligible = false;
 
@@ -491,7 +492,7 @@ nodes.p1a_sys_design = {
 - A4 signal_chain_analysis.md: 逐级信号形态、幅度、SNR、动态余量与瓶颈标注
 - A5 performance_bounds.md: 理论界(CRLB/Shannon等)与预期差值 dB
 - A6 fixed_point_strategy.md: 逐级位宽、Q 格式草案、溢出/截断策略
-${systemFlow ? '按 system-signoff.md 在 06_doc/hdl-design-profile.json 填 workload 的 peakRate、sustainedRate（含观察窗口）、maxBurst 与 latency（起止事件），用 scope 引用规格原文；微架构复用这份签收边界。' : ''}
+${systemFlow ? '按 system-signoff.md 填 06_doc/hdl-design-profile.json 的 workload 和规格来源。硬截止在 scheduleContract.cases 签收场景、帧、到达节拍、时限与预期。歧义先问工程师。' : '硬截止需 systemSignoff。'}
 [红线] 全项目统一同步高有效复位 i_rst (always_ff @(posedge clk) if (i_rst))，禁 rst_n/异步复位。`,
       { agentType: 'algorithm-engineer', label: 'p1a-system-design', phase: 'Phase 1a 系统方案设计', modelTier: 'deep' });
     if (systemFlow) reviewedLoadScope = (await systemGate('load')).loadScopeSha256;
@@ -526,8 +527,7 @@ nodes.p1b_micro_arch = {
       () => modelStep(`Phase 1b 微架构-逻辑 (${modules.join(', ') || '项目默认'}) — 满足 gate-checklist-p1b.md:
 - B1 06_doc/architecture_tradeoff.md: ≥2 架构(并行/折叠/串行)四维定量对比(面积/延迟/吞吐/Fmax)
 - B2 06_doc/resource_budget_tracking.md: DSP/LUT/BRAM 逐级预估与预算核对
-${systemFlow ? '形成 06_doc/hdl-design-profile.json、06_doc/simulation-profile.json 和 p3-plan.json 的 systemEvidence。在 fieldSources 登记关键字段的生产端与消费端。参照 system-signoff.md 核对物理资源探针、签收工况、测量方式、独立参考与预定系统测试。' : ''}
-${args?.productRelease === true ? '在设计 profile 的 releaseTarget 登记 scope=board、产品封装顶层 top、完整器件 part 和 P4 严格签收回执路径 strictReceipt。与批准的 Vivado board/route 作业核对后提交 design-review。' : ''}
+${systemFlow ? '按 system-signoff.md 补设计与仿真 profile、fieldSources 和 P3 systemEvidence。逐帧核对硬截止，按预算来源复核实测范围。缺证据或范围变化则退回评审。' : ''}
 - B3 06_doc/timing_estimate.md: 组合级数、关键路径与流水插入策略
 - B4 审 06_doc/interface_contract.md: 握手可综合、反压可行、输出均可由实际输入/本地存储推导(禁靠 scoreboard 补输入)、统一同步高有效 i_rst
 - B5 写 06_doc/verification_strategy.md、var/workflow/p3-plan.json。按 hdl-coding/system-signoff.md 填 strategySha256、modules 场景、interfaceContractSha256、observations、leafTiming。取点有歧义先问工程师，P2 后绑定参考摘要。
@@ -538,9 +538,9 @@ ${args?.productRelease === true ? '在设计 profile 的 releaseTarget 登记 sc
 
     // ── 校验 architecture.yaml 完整性 (确定性脚本判定) ─────────
     log(`🔍 校验 architecture.yaml (hdl-evidence-gate --arch)`);
-    const archGate = await _evidenceGate(['--arch'], 'p1b-arch-evidence', 'Phase 1b 微架构设计');
+    const archGate = await _evidenceGate(['--arch',...moduleOnlyFlags], 'p1b-arch-evidence', 'Phase 1b 微架构设计');
     if (archGate.ok !== true) {
-      throw new Error(`❌ architecture.yaml 校验失败:\n   ${archGate.failures.join('\n   ')}\n   P1b 未产出微架构文件, 请确保写入 06_doc/architecture.yaml`);
+      throw new Error(`P1b 设计准入失败\n${archGate.failures.join('\n')}`);
     }
     log('✅ architecture.yaml 存在 (字段完整性告警见门禁输出)');
     if (systemFlow) reviewedSystemScope = (await systemGate('design')).scopeSha256;
@@ -632,7 +632,7 @@ nodes.p3_tb_build = {
       : '';
     return modelStep(`Phase 3 编写 Testbench (${modules.join(', ') || '项目默认'}):
 1. 唯一 02_sim/<mod>/tb_<mod>.sv (已有则原地覆盖): 含 SVA 握手断言、反压/帧界覆盖、$dumpvars、读 02_sim/tv/<mod>_tv.txt 自动 scoreboard 比对。
-2. 对比脚本 02_sim/check_<mod>.py: 比对已签收算法取点，按 system-signoff.md 导出每个端口的有效事务及摘要到 check_results/<mod>.json 的 observations。需要叶级 OOC 时提供 leafTiming 原生报告与输入摘要。${inlineProbeHint}`,
+2. 对比脚本 02_sim/check_<mod>.py: 比对已签收算法取点，按 system-signoff.md 导出每个端口的有效事务及摘要到 check_results/<mod>.json 的 observations。需要叶级 OOC 时用 system-signoff.md 的 hdl-leaf-ooc.cjs 宿主作业生成 leafTiming，保留 runId。${inlineProbeHint}`,
       { agentType: 'logic-engineer', label: 'p3-tb', phase: 'Phase 3 TB+向量生成', modelTier: 'standard' },
       { required: { modules, mode: liteMode ? 'lite' : 'full' }, evidence: archEv });
   },
@@ -676,7 +676,7 @@ async function verifyRtlReadiness() {
       || moduleOrder.length !== new Set(moduleOrder).size || moduleOrder.length !== modules.length
       || modules.some(mod => !moduleOrder.includes(mod))) throw new Error('P4 requires an explicit order covering every target module');
   const modeFlags = liteMode ? ['--lite'] : args?.goldenBaseline ? ['--with-baseline'] : [];
-  const ready = await _evidenceGate(['--rtl-ready',...modeFlags,...limitFlags,'--modules',moduleOrder.join(',')],
+  const ready = await _evidenceGate(['--rtl-ready',...moduleOnlyFlags,...modeFlags,...limitFlags,'--modules',moduleOrder.join(',')],
     'rtl-ready', preparationOnly ? 'Phase 3 TB+向量生成' : 'Phase 4 RTL编码');
   const readyJson = _parseStrictJsonObject(ready.gateJson);
   if (ready.ok && !liteMode && readyJson?.fixedPointReceiptSha256 !== verifiedFixedPointDigest) {
@@ -866,7 +866,7 @@ nodes.p45_evidence_gate = {
     if (modules.length === 0) {
       log('⚠️ [证据门禁] 模块列表为空 — 无模块级证据可查, 仅在初始化空项目时可接受。');
     } else {
-      const gateRes = await _evidenceGate(['--modules',modules.join(',')], 'p45-evidence', 'Phase 4.5 证据门禁');
+      const gateRes = await _evidenceGate(['--modules',modules.join(','),...moduleOnlyFlags], 'p45-evidence', 'Phase 4.5 证据门禁');
       const gateReport = _parseStrictJsonObject(gateRes.gateJson) || {};
       allResults = Array.isArray(gateReport.modules) ? gateReport.modules : [];
 
@@ -1207,6 +1207,10 @@ nodes.p6b_vivado_check = {
       ? `目标器件: ${fpgaPart}`
       : `目标器件: 未由 args.part 指定 — 先从 03_xdc/*.xdc、04_prj/ 工程或 06_doc/ 中找器件型号; 仍找不到就只跑到 rtlcheck 阶段 (它也需要 -part, 可用同系列任一型号做方法学检查并在 skip_reason 里注明)。`;
 
+    // The review can outlive a receipt or its host-side run record.
+    if (systemFlow) {
+      await systemGate('regression',['--modules',modules.join(','),'--p5-digest',acceptedP5.evidenceSha256]);
+    }
     const localVivado = hasAction('vivado');
     const res = localVivado ? await workflowAction({kind:'vivado',projectRoot,label:'p6b-vivado-check',part:fpgaPart,modules,system:systemFlow,
       ...(releaseTarget ? {releaseTarget} : {})}) :

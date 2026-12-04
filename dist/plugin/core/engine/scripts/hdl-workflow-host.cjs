@@ -221,6 +221,15 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
         const {releaseTarget} = JSON.parse(report.gateJson).system;
         if (releaseTarget) checkReleaseProfile(releaseTarget);
       }
+      if (report.ok && ['integration','result','regression'].includes(opts.systemPhase)) {
+        const {releaseTarget} = JSON.parse(report.gateJson).system;
+        if (releaseTarget?.scope === 'board') {
+          checkReleaseProfile(releaseTarget);
+          const simulation = json(projectFile(root,'06_doc/simulation-profile.json')).simulation;
+          require('./lib/hdl-system-evidence.cjs').checkBoardCompileScope(root,releaseTarget,simulation,
+            Object.keys(consumerInputs(profiles.vivado)));
+        }
+      }
       if (opts.systemPhase === 'vectors' && report.ok && profiles.regression) {
         const {system} = JSON.parse(report.gateJson);
         const missing = system.cases.filter(id => !profiles.regression.cases?.includes(id));
@@ -454,13 +463,14 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
       const runDir = path.dirname(evidencePath);
       const receipt = timingReceipt(data,profile,runDir,{projectRoot:root,startedAtMs});
       const checkSkew = profile.stage === 'route' && profile.busSkewContract;
-      if (req.system === true || checkSkew) {
+      if (req.system === true || checkSkew || data[receipt.stage]?.attribution_status!==undefined) {
         const dir = typeof data.report_dir === 'string' && path.resolve(runDir,data.report_dir);
         if (!dir || !fs.existsSync(dir) || !inside(runDir,fs.realpathSync.native(dir))) return fail('insufficient','System physical reports missing from this run');
         const scope = profile.scope || 'board';
         if (!['default','ooc'].includes(data.mode) || (data.mode === 'ooc') !== (scope === 'ooc'))
           return fail('insufficient','Vivado mode differs from approved physical scope');
         const native = require('./hdl-physical-preflight.cjs').checkPhysicalReports(dir,{stage:receipt.stage,scope,
+          requireSetupInventory:true,stageSummary:data[receipt.stage],
           part:profile.part,top:profile.top,requireCdc:true,minWns:profile.minWns ?? 0,minWhs:profile.minWhs ?? 0,
           ...(checkSkew ? {busSkewContract:projectFile(root,profile.busSkewContract)} : {})});
         if (!native.pass || native.metrics.wns !== receipt.wns_ns || native.metrics.whs !== receipt.whs_ns) {
@@ -490,7 +500,8 @@ function createHdlWorkflowBindings({projectRoot,stateDir,runId,signoffId = runId
       }
       const complete = data.status === 'PASS' && integer(data.compared_points) && data.compared_points > 0 &&
         data.mismatches === 0 && Array.isArray(data.modules) && req.modules.every(mod => data.modules.includes(mod)) &&
-        profile.cases.every(id => data.cases?.[id]?.status === 'PASS' && integer(data.cases[id].compared_points) && data.cases[id].compared_points > 0);
+        profile.cases.every(id => data.cases?.[id]?.status === 'PASS' && integer(data.cases[id].compared_points) && data.cases[id].compared_points > 0) &&
+        Object.values(data.cases || {}).every(row => row?.status === 'PASS' && (row.mismatches === undefined || row.mismatches === 0));
       if (!complete) return fail('insufficient','Missing passing module or mandatory case evidence');
       if (req.systemCases) atomicWriteJson(publicationPath('var/workflow/p6/regression.json'),data,{retryBusyRename:true});
       return {...ref,ok:true,executed:true,verified:true,coverageComplete:true,compared_points:data.compared_points};

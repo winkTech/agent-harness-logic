@@ -7,6 +7,7 @@ const os = require('node:os');
 const {spawnSync} = require('node:child_process');
 const {createHash} = require('node:crypto');
 const {createHdlWorkflowBindings} = require('../hdl-workflow-host.cjs');
+const {prepareModule} = require('./fixtures/hdl-p3-contract.cjs');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 test('one verified export with 21 consumers: only three changed vectors invalidate module evidence', async t => {
@@ -19,6 +20,10 @@ test('one verified export with 21 consumers: only three changed vectors invalida
   };
   const hashFile = name => sha(fs.readFileSync(path.join(root,name)));
   const mods = Array.from({length:21},(_,i) => 'm'+i);
+  const leafTiming = Object.fromEntries(mods.map(mod => [mod, {
+    required:false, reason:'This vector consumer checks a pair of integers and has no RTL arithmetic path.',
+  }]));
+  for (const mod of mods) prepareModule(root,mod,{leafTiming});
   const vector = mod => '02_sim/tv/' + mod + '_tv.txt';
   const planFile = '06_doc/vector-export-plan.json', receipt = 'var/workflow/vector-export.json';
   const plan = {entry:'gen.cjs',inputs:['gen.cjs','cases.json'],outputs:mods.map(vector)};
@@ -52,16 +57,18 @@ test('one verified export with 21 consumers: only three changed vectors invalida
   ].join('\n'));
   const profiles = {simulate:{}};
   for (const mod of mods) {
+    const rtl = '01_src/00_hdl/' + mod + '/' + mod + '.sv';
     const tb = '02_sim/' + mod + '/tb_' + mod + '.sv', check = '02_sim/check_' + mod + '.py';
+    write(rtl,'module ' + mod + '; endmodule');
     write(tb,'module tb_' + mod + '; endmodule');
     write(check,'import shared\n');
     const vec = vector(mod);
     const [input,expected] = fs.readFileSync(path.join(root,vec),'utf8').split(' ').map(Number);
     assert.equal(input+1,expected);
-    const hashes = Object.fromEntries([tb,check,checker,vec,planFile].map(p => [p,hashFile(p)]));
+    const hashes = Object.fromEntries([rtl,tb,check,checker,vec,planFile].map(p => [p,hashFile(p)]));
     write('02_sim/check_results/'+mod+'.json',{module:mod,status:'PASS',compared_points:1,mismatches:0,vectorExport:binding(mod),hashes});
     profiles.simulate[mod]={executable:process.execPath,args:['job.cjs',mod],version:'1',top:mod,
-      inputs:['job.cjs',tb,check,vec],vectorExport:binding(mod),tools:[{executable:process.execPath,versionArgs:['--version'],expectedVersion:process.version}]};
+      inputs:['job.cjs',rtl,tb,check,vec],vectorExport:binding(mod),tools:[{executable:process.execPath,versionArgs:['--version'],expectedVersion:process.version}]};
   }
   const gate = () => {
     const script=path.join(__dirname,'../hdl-evidence-gate.cjs');

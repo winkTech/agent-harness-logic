@@ -109,7 +109,7 @@ test('generated route host forwards the bus skew file as a signed input and a na
 
 test('Tcl invokes skew signoff for a fresh route and resumed routed checkpoint, and skips unsigned and earlier stages', t=>{
   const source=fs.readFileSync(flow,'utf8');
-  const procs=['physical_gate','preflight_resumed','do_route'].map(name=>{
+  const procs=['capture_setup','physical_gate','preflight_resumed','do_route'].map(name=>{
     const match=source.match(new RegExp('^proc '+name+' [\\s\\S]*?^\\}', 'm'));
     assert.ok(match,'missing '+name);
     return match[0];
@@ -135,7 +135,14 @@ proc report_bus_skew {flag file} {
     set writer [open $file w];puts $writer "fresh skew";close $writer
     lappend ::reports $file
 }
+proc export_setup_families {file count top} {
+    if {$count != 0 || $top ne "top"} {error "bad setup capture parameters"}
+    lappend ::captures $file
+}
 proc exec args {
+    if {[lindex $args 2] eq "--tcl-setup-count"} {return 0}
+    if {[lindex $args 2] eq "--seal-setup"} {return {attribution_status complete setup_expected 0 setup_enumerated 0 setup_attributed 0}}
+    if {[lsearch -exact $args --require-setup-inventory]<0} {error "missing setup coverage gate"}
     set stage [lindex $args [expr {[lsearch -exact $args --stage]+1}]]
     set i [lsearch -exact $args --bus-skew-contract]
     if {$stage eq "route" && $::CFG(bus_skew_contract) ne ""} {
@@ -155,6 +162,8 @@ preflight_resumed opt
 set CFG(bus_skew_contract) {}
 do_route
 if {$reports ne {rpt/route_bus_skew.rpt rpt/resume_route/route_bus_skew.rpt}} {error "unexpected reports: $reports"}
+if {$captures ne {rpt/route_setup_families.tsv rpt/resume_route/route_setup_families.tsv rpt/resume_synth/synth_setup_families.tsv rpt/route_setup_families.tsv}} {error "unexpected captures: $captures"}
+if {[dict get $RESULT(route) attribution_status] ne "complete"} {error "missing route coverage"}
 puts TCL_BUS_SKEW_PASS
 `;
   const root=workspace(t), script=path.join(root,'route fixture.tcl');
@@ -254,6 +263,88 @@ test('synthesis publishes DCP and exact setup/hold results ahead of optional rep
     t.diagnostic(JSON.stringify({mode:result.synth.report_mode, ...early}));
   }
 });
+
+test('Tcl exporter keeps real top ports, lost hierarchy, duplicate pins and short enumeration distinct', t=>{
+  const dir=workspace(t);
+  fs.writeFileSync(path.join(dir,'owners.sv'),[
+    '/* module wrong;', 'endmodule */ module top;', '  reg direct; // `ifdef IGNORED', 'endmodule',
+    'module a; endmodule module b; endmodule'
+  ].join('\n'));
+  fs.writeFileSync(path.join(dir,'conditional.sv'),[
+    '`ifdef USE_A','module active_a;','`else','module inactive_b;','`endif','reg q;','endmodule'
+  ].join('\n'));
+  const script=[
+    'source {'+path.join(path.dirname(flow),'timing_families.tcl').replaceAll('\\','/')+'}',
+    'proc get_timing_paths args {return $::paths}',
+    'proc get_ports args {if {[lindex $args end] eq "out"} {return out}; return {}}',
+    'proc get_cells args {return [lindex $args end]}',
+    'proc get_property args {',
+    '  set key [lindex $args end-1]; set obj [lindex $args end]',
+    '  switch $key {',
+    '    ENDPOINT_PIN {return $obj} STARTPOINT_PIN {return launch/C} GROUP {return clk}',
+    '    SLACK {return -1} DATAPATH_DELAY {if {$obj eq "u/d/D"} {return 5}; return 4.001}',
+    '    DATAPATH_LOGIC_DELAY {return 3} DATAPATH_NET_DELAY {return 1}',
+    '    IS_PRIMITIVE {return 0} ORIG_REF_NAME {if {$obj eq "u"} {return leaf}; return {}}',
+    '    FILE_NAME {if {$obj eq "conditional"} {return conditional.sv}; return owners.sv}',
+    '    LINE_NUMBER {if {$obj eq "direct"} {return 3}; if {$obj eq "conditional"} {return 6}; return 5}',
+    '  }',
+    '}',
+    'set paths {u/d/D direct/D flat/D conditional/D out}',
+    'export_setup_families short_families.tsv 6 top',
+    'set paths {u/d/D u/d/D}',
+    'if {![catch {export_setup_families dup_families.tsv 2 top} err] || ![string match "duplicate*" $err]} {error "duplicate accepted"}',
+    'export_setup_families empty_families.tsv 0 top'
+  ].join('\n');
+  fs.writeFileSync(path.join(dir,'verify.tcl'),script);
+  const run=(exe,args)=>spawnSync(exe,args,{cwd:dir,encoding:'utf8',timeout:10000});
+  let result=run('tclsh',['verify.tcl']);
+  if (result.error?.code==='ENOENT') {
+    const py=['python','python3'].find(exe=>run(exe,['-c','import tkinter']).status===0);
+    if (!py) return t.skip('requires Tcl or Python tkinter');
+    result=run(py,['-c',"import tkinter; tkinter.Tcl().eval('source verify.tcl')"]);
+  }
+  assert.equal(result.status,0,result.error?.message || result.stderr);
+  const rows=name=>fs.readFileSync(path.join(dir,name+'.tsv'),'utf8').trim().split(/\r?\n/).slice(1);
+  assert.deepEqual(rows('short_endpoints').map(row=>row.split('\t').slice(4,6)),[
+    ['leaf','original'],['top','source'],['unknown(.)','unresolved'],['unknown(.)','unresolved'],['top','port']
+  ]);
+  assert.ok(rows('short_families').some(row=>row.startsWith('top\t2\t-1\t75.000\t25.000\t') && row.endsWith('\tmixed')));
+  assert.ok(rows('short_families').some(row=>row.startsWith('leaf\t1\t-1\tNA\tNA\t')));
+  assert.deepEqual(rows('empty_families'),[]);
+  assert.deepEqual(rows('empty_endpoints'),[]);
+});
+
+test('native setup inventory separates two leaf modules and genuine top logic',
+  {skip:!process.env.HDL_VIVADO_BIN}, t=>{
+    const dir=workspace(t,true), source=path.join(dir,'twin.v'), xdc=path.join(dir,'core.xdc');
+    fs.writeFileSync(source,[
+      'module left_leaf(input wire clk,en,output wire q);',
+      "reg [63:0] state=1; always @(posedge clk) if(en) state<=state+1'b1; assign q=state[63];",
+      'endmodule',
+      'module right_leaf(input wire clk,en,output wire q);',
+      "reg [95:0] other=1; always @(posedge clk) if(en) other<=other+1'b1; assign q=other[95];",
+      'endmodule',
+      'module twin(input wire clk,en,output wire q0,q1,q2);',
+      'left_leaf a(clk,en,q0); right_leaf b(clk,en,q1);',
+      "reg [39:0] direct=1; always @(posedge clk) if(en) direct<=direct+1'b1; assign q2=direct[39];",
+      'endmodule',''
+    ].join('\n'));
+    fs.writeFileSync(xdc,'create_clock -name core -period 0.30 [get_ports clk]\n');
+    const result=launch(dir,process.env.HDL_VIVADO_BIN,source,xdc,'xc7a100tcsg324-2',
+      {stage:'synth',scope:'ooc',reports:'quick',top:'twin',exit:1});
+    const rpt=path.join(dir,result.report_dir), s=result.synth;
+    assert.equal(s.attribution_status,'complete');
+    assert.equal(s.setup_expected,s.failing_setup_endpoints);
+    assert.equal(s.setup_enumerated,s.setup_expected);
+    assert.equal(s.setup_attributed,s.setup_expected);
+    const lines=fs.readFileSync(path.join(rpt,'synth_setup_families.tsv'),'utf8').trim().split(/\r?\n/).slice(1);
+    assert.deepEqual(lines.map(x=>x.split('\t')[0]).sort(),['left_leaf','right_leaf','twin']);
+    const read=()=>require('../hdl-physical-preflight.cjs').checkPhysicalReports(rpt,{scope:'ooc',requireSetupInventory:true});
+    assert.equal(read().attribution.status,'complete');
+    fs.appendFileSync(source,'// changed after synthesis\n');
+    assert.equal(read().attribution.status,'invalid');
+    fs.writeFileSync(source,fs.readFileSync(source,'utf8').split('// changed after synthesis')[0]);
+  });
 
 test('archived result_commit_bridge reaches native Vivado RTL reports from a sanitized Windows shell',
   {skip:process.platform!=='win32' || !process.env.HDL_VIVADO_BIN || !process.env.HDL_WIFI_AUDIT},t=>{

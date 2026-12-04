@@ -75,7 +75,21 @@ function dependencies(calls, overrides = {}) {
 
 async function assertPreciseRouting(router) {
   let calls = [];
-  let result = await router.route(payload('PostToolUse', 'Edit'), dependencies(calls));
+  const file = path.join(gateFixture, 'rtl', 'example.sv');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const edit = () => router.route(payload('PostToolUse', 'Edit', {
+    cwd: gateFixture, tool_input: { file_path: file },
+  }), dependencies(calls));
+  let result = await edit();
+  assert.equal(result.decision, 'warn');
+  assert.match(result.additionalContext, /无法读取文件/);
+  fs.writeFileSync(file, 'module example(input [127:0] a,b, output [255:0] y); assign y=a*b; endmodule\n');
+  result = await edit();
+  assert.equal(result.decision, 'warn');
+  assert.match(result.additionalContext, /128/);
+  calls = [];
+  fs.writeFileSync(file, 'module example(input a, output y); assign y=a; endmodule\n');
+  result = await edit();
   assert.deepEqual(calls, [
     'verification:PostToolUse:Edit',
     'risk:PostToolUse:Edit',

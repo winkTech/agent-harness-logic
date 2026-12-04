@@ -414,10 +414,32 @@ proc check_board_ports {} {
     }
 }
 
+proc capture_setup {stage dir {failing ""} {publish 1}} {
+    global CFG RESULT physical_checker
+    foreach suffix {coverage.json endpoints.tsv families.tsv} {
+        file delete [file join $dir ${stage}_setup_$suffix]
+    }
+    if {$publish} { dict set RESULT($stage) attribution_status unverified }
+    if {$failing eq "null"} {return}
+    if {[catch {
+        if {$failing eq ""} {
+            set failing [exec node $physical_checker --tcl-setup-count [file join $dir ${stage}_timing_summary.rpt]]
+        }
+        export_setup_families [file join $dir ${stage}_setup_families.tsv] $failing $CFG(top)
+        set coverage [exec node $physical_checker --seal-setup $dir $stage]
+    } error]} { die "setup endpoint attribution $stage: $error" 1 }
+    puts "\[flow\] $stage $coverage"
+    if {$publish} { set RESULT($stage) [dict merge $RESULT($stage) $coverage] }
+    if {[dict get $coverage attribution_status] ne "complete"} {
+        note_fail $stage "incomplete setup attribution: $coverage"
+    }
+}
+
 proc physical_gate {stage reports {completed 0}} {
     global CFG physical_checker RESULT
     if {$physical_checker eq ""} { die "Vivado physical preflight script missing" }
     set args [list --reports $reports --stage $stage --scope [expr {$CFG(mode) eq "ooc" ? "ooc" : "board"}] --top $CFG(top) --part $CFG(part)]
+    lappend args --require-setup-inventory
     if {$stage eq "route"} { lappend args --require-cdc }
     if {$stage eq "route" && $CFG(bus_skew_contract) ne ""} {
         set report [file join $reports route_bus_skew.rpt]
@@ -453,6 +475,7 @@ proc preflight_resumed {stage} {
         report_route_status -file $dir/route_status.rpt
         native_cdc $dir/route_cdc.rpt
     }
+    capture_setup $prev $dir "" 0
     physical_gate $prev $dir
     if {$prev ne "route" && [dict get [native_cdc $dir/${prev}_cdc.rpt] critical] > 0} {
         die "CDC critical crossings in resumed checkpoint" 1
@@ -587,12 +610,7 @@ proc do_synth {} {
     }
     puts "\[flow\] synth_design completed | $timing | checkpoint=$checkpoint | $RPT/synth_timing.json"
     flush stdout
-    set failing [dict get $timing failing_setup_endpoints]
-    if {[string is integer -strict $failing] && [catch {
-        export_setup_families $RPT/synth_setup_families.tsv $failing
-    } error]} {
-        die "setup endpoint attribution: $error" 1
-    }
+    capture_setup synth $RPT [dict get $timing failing_setup_endpoints]
     required_report utilization [list report_utilization -hierarchical -file $RPT/synth_utilization.rpt]
     required_report drc [list report_drc -file $RPT/synth_drc.rpt]
     set resources [native_resources $RPT/synth_utilization.rpt]
@@ -658,6 +676,7 @@ proc do_place {} {
     required_report place_timing [list report_timing_summary -delay_type min_max -report_unconstrained -max_paths 10 -file $RPT/place_timing_summary.rpt]
     required_report place_util [list report_utilization -hierarchical -file $RPT/place_utilization.rpt]
     set RESULT(place) [list wns [get_slack max] whs [get_slack min]]
+    capture_setup place $RPT
 }
 
 proc do_route {} {
@@ -707,6 +726,7 @@ proc do_route {} {
     # 布线后时序为负 = 这个设计上板会失败，是比综合阶段严重得多的信号
     if {$wns ne "null" && $wns < 0} { note_fail route "布线后 WNS=$wns ns < 0，时序未收敛" }
     if {$whs ne "null" && $whs < 0} { note_fail route "布线后 WHS=$whs ns < 0，保持时间违例" }
+    capture_setup route $RPT
     physical_gate route $RPT 1
 }
 

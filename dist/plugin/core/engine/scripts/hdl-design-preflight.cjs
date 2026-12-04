@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { projectFile } = require('./lib/hdl-phase-readiness.cjs');
-const { checkCapacity, checkRates, checkSchedule, checkReuse } = require('./lib/hdl-design-contracts.cjs');
+const { checkCapacityDocument, checkRates, checkSchedule, checkReuse } = require('./lib/hdl-design-contracts.cjs');
 
 const groups = {
   design: ['scope', 'probe'],
@@ -52,10 +52,14 @@ function projectReader(root) {
 
 function checkValues(read, row, profile) {
   const doc = read(row.file);
+  let budgetEvidence;
+  const options={assertions:row.assertions,explicitLedger:row.capacityLedger===true,
+    reuse:profile.budgetReuse,ledgerId:row.id,read,profile,owner:row};
   if (row.kind === 'probe' && !row.summaryPrefix && !row.assertions?.some(rule => Object.hasOwn(rule,'contains'))) {
     const data = doc.json();
-    if (data && (row.capacityLedger === true || ('used' in Object(data) && 'limits' in Object(data)) ||
-        row.assertions?.some(rule => rule.path?.[0] === 'remaining'))) checkCapacity(data,profile.budgetReuse);
+    if (data || row.capacityLedger === true) {
+      budgetEvidence=checkCapacityDocument(data,options);
+    }
   }
   let metrics;
   if (row.summaryPrefix !== undefined) {
@@ -64,11 +68,9 @@ function checkValues(read, row, profile) {
     const prefix = string(row.summaryPrefix,'native summary marker');
     const lines = doc.text.split(/\r?\n/).filter(line=>line.startsWith(prefix+' '));
     requireThat(lines.length === 1, 'missing or ambiguous native summary '+prefix);
-    metrics = Object.create(null);
-    for (const m of lines[0].matchAll(/(?:^|\s)([\w.-]+)=(-?\d+(?:\.\d+)?)(?=\s|$)/g)) {
-      requireThat(!Object.hasOwn(metrics,m[1]), 'ambiguous summary metric '+m[1]);
-      metrics[m[1]] = Number(m[2]);
-    }
+    const parsed=require('./lib/hdl-design-contracts.cjs').nativeMetrics(lines[0],row);
+    metrics=parsed.metrics;
+    if(parsed.ledger) budgetEvidence=checkCapacityDocument(parsed.ledger,options);
   }
   for (const rule of nonempty(row.assertions, 'measured assertions')) {
     if (Object.hasOwn(rule, 'contains')) {
@@ -90,6 +92,7 @@ function checkValues(read, row, profile) {
       }
     }
   }
+  if(budgetEvidence?.length) return {budgetEvidence};
 }
 
 // Check the direct production call boundary. An explicit list prevents a
@@ -342,12 +345,14 @@ function checkDesignPreflight(root, profile, stage = 'integration') {
   const failures = [];
   const checks = [];
   const read = projectReader(root);
+  read.root=root;
+  let scheduleEvidence;
   try {
     const stages = Object.keys(groups);
     for (const check of [
       () => checkRates(profile.workload?.sampleInterfaces),
-      () => checkSchedule(read, profile),
-      () => checkReuse(read, profile.budgetReuse),
+      () => { scheduleEvidence=checkSchedule(read, profile); },
+      () => { read.reuseEvidence=checkReuse(read,profile.budgetReuse); },
     ]) {
       try { check(); } catch (error) { failures.push(error.message); }
     }
@@ -369,13 +374,14 @@ function checkDesignPreflight(root, profile, stage = 'integration') {
       for (const row of selected) {
         try { const detail = inspect[kind](read, row, profile); checks.push({ id: row.id, kind, ok: true, ...detail }); }
         catch (error) {
-          failures.push(row.id + ': ' + error.message);
+          const message=error.message.startsWith(row.id+': ') ? error.message : row.id+': '+error.message;
+          if(!failures.includes(message)) failures.push(message);
           checks.push({ id: row.id, kind, ok: false });
         }
       }
     }
   } catch (error) { failures.push(error.message); }
-  return { ok: failures.length === 0, failures, checks };
+  return { ok: failures.length === 0, failures, checks, ...(scheduleEvidence && {scheduleEvidence}) };
 }
 
 function checkImplementationPorts(root, inputNames) {
@@ -390,4 +396,4 @@ function checkImplementationPorts(root, inputNames) {
   }
 }
 
-module.exports = { checkDesignPreflight, checkFieldSources, checkImplementationPorts };
+module.exports = { checkDesignPreflight, checkFieldSources, checkImplementationPorts, projectReader };
